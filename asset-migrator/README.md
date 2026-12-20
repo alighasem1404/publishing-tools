@@ -21,13 +21,14 @@ Every new link looks like `https://github.com/fabfictionrpg/paging/blob/main/<pr
 ## Use it
 
 1. **Your book.** Drop the Markdown, JSON or HTML file.
-2. **Project.** Choose the project folder, or **New project** to make one.
+2. **Project.** Choose the project folder, or **+ New project** at the top of the list to make one.
 3. **Your images.** Drop the images or a ZIP, or paste a folder. Skip this if you have not saved them yet, or if they are already in your GitHub folder.
 4. **Image names.** Choose one:
    - **Alt text.** "Castle at night" becomes `Castle at night.png`. Images without alt text are numbered.
    - **List of links and names.** Paste links in one box and names in the other. Line 1 goes with line 1, and so on.
 5. **Check my book.** If a link in the book is not in your list, a pop-up shows it with the names that are left. Open the image in your browser and pick its name. A link you leave without a name stays unchanged.
-6. **Update my book,** then download the new copy. Your original file is never changed.
+6. **Check the images.** Each one is shown large, with its name, the heading above it and the words around it. **Open original** shows the old image for comparison. **Wrong image** lets you replace it.
+7. **Confirm and upload.** Nothing reaches GitHub until you tick the box and press the upload button. Then download the new copy of your book. Your original file is never changed.
 
 **Images you have not saved yet.** Press **Open the first image**. The app opens it in your browser. Press Ctrl+S, then Enter. The app picks up the file from your Downloads folder, names it, and opens the next one by itself. You never type a filename. Files you saved stay known if you close the app.
 

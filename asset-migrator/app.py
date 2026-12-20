@@ -20,6 +20,7 @@ from PIL import Image
 
 from asset_migrator.collector import Collector, Store, downloads_folder
 from asset_migrator.config import Config, ConfigError, load_config, save_config
+from asset_migrator.context import place_of
 from asset_migrator.git_sync import GitRepo, find_git
 from asset_migrator.manifest import Manifest
 from asset_migrator.models import Cancelled, Document, MigratorError, Plan
@@ -29,6 +30,7 @@ from asset_migrator.pipeline import Migrator, PlanOptions, make_documents
 from asset_migrator.providers.local_files import from_bytes, load_path, load_zip
 from asset_migrator.preset import REPOSITORY, is_preset, preset_config
 from asset_migrator.reporter import item_rows, redact_url, zip_outputs
+from asset_migrator.scanner import decode_document
 from asset_migrator.url_resolver import UrlResolver
 
 CONFIG_PATH = Path(os.environ.get("ASSET_MIGRATOR_CONFIG") or Path(__file__).parent / "config.yaml")
@@ -145,6 +147,19 @@ def thumbnail(workspace: str, sha256: str) -> str | None:
         buffer = io.BytesIO()
         small.save(buffer, "PNG")
     return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+
+
+@st.cache_data(max_entries=1000, show_spinner=False)
+def large_preview(workspace: str, sha256: str) -> bytes | None:
+    data = Manifest(workspace).image_bytes(sha256)
+    if not data:
+        return None
+    with Image.open(io.BytesIO(data)) as image:
+        small = image.convert("RGBA")
+        small.thumbnail((700, 700))
+        buffer = io.BytesIO()
+        small.save(buffer, "WEBP", quality=85)
+    return buffer.getvalue()
 
 
 # --- first start ------------------------------------------------------------
@@ -264,7 +279,7 @@ def main_screen() -> None:
                 saved[k] = file
         options = PlanOptions(naming, [*local_files, *saved.values()],
                               state.matches | {k: f.file_id for k, f in saved.items()},
-                              set(state.skip), dict(state.overrides), names=names)
+                              set(state.skip), wrong=set(state.wrong), overrides=dict(state.overrides), names=names)
         docs = copy.deepcopy(documents)
         state.problem = None
         start_job("plan", cfg, lambda engine: engine.plan(docs, options), key=key)
@@ -318,10 +333,10 @@ def project_input(cfg: Config, resume: dict | None) -> str | None:
             st.error(f"Your projects could not be loaded. Check your internet connection.\n\n{exc}")
             st.button("Try again")
             return None
-    options = [*state.folders, NEW_PROJECT]
+    options = [NEW_PROJECT, *state.folders]
     chosen = st.selectbox("Which project is this book for?", options, key="project",
                           index=option_index(options, cfg.repository.assets_dir), placeholder="Choose a project",
-                          format_func=lambda v: "New project" if v == NEW_PROJECT else v)
+                          format_func=lambda v: "+ New project" if v == NEW_PROJECT else v)
     if chosen != NEW_PROJECT:
         return chosen
     typed = st.text_input("Name of the new project", key="new_project")
@@ -437,7 +452,7 @@ def names_dialog(unnamed: list[str], left_over: list[str]) -> None:
 # --- review and start -----------------------------------------------------------
 
 def review(plan: Plan, cfg: Config, naming, local_files: list) -> None:
-    st.subheader("5. Check and start")
+    st.subheader("5. Check the images")
     names = {d.doc_id: d.name for d in plan.documents}
     for doc_id, why in plan.scan.errors.items():
         st.error(f"{names[doc_id]}: {why}")
@@ -450,26 +465,30 @@ def review(plan: Plan, cfg: Config, naming, local_files: list) -> None:
     new = sum(a.is_new for a in plan.assets.values())
     ready, waiting = len(plan.ready), len(plan.unresolved)
     st.write(f"**{plural(ready, 'image')} ready**" + (f", **{waiting} still need attention**" if waiting else ""))
+    collect_images(plan, cfg)
+    if state.get("collector"):
+        return
+    choices, pending = file_choices(plan, cfg, local_files)
+    if state.wrong and st.button("Undo: use the images I marked as wrong"):
+        state.wrong, state.recheck = set(), True
+        st.rerun()
+    image_cards(plan, cfg)
     table = [{
         "Image": thumbnail(cfg.workspace, item.image.sha256) if item.image else None,
         "Name": row["filename"] or "", "Status": STATUS_TEXT.get(item.status, item.status),
         "Note": row["error"] or "; ".join(row["notes"]), "Old link": row["source_url"],
     } for item, row in zip(plan.items, item_rows(plan))]
-    edited = st.data_editor(
-        table, hide_index=True, width="stretch", key=f"table_{state.version}",
-        disabled=["Image", "Status", "Note", "Old link"],
-        column_config={"Image": st.column_config.ImageColumn(width="small"),
-                       "Name": st.column_config.TextColumn(help="Click a name to change it.")})
+    with st.expander("Change names, or see the whole list"):
+        edited = st.data_editor(
+            table, hide_index=True, width="stretch", key=f"table_{state.version}",
+            disabled=["Image", "Status", "Note", "Old link"],
+            column_config={"Image": st.column_config.ImageColumn(width="small"),
+                           "Name": st.column_config.TextColumn(help="Click a name to change it.")})
     changes = {}
     for item, before, after in zip(plan.items, table, edited):
         typed = (after["Name"] or "").strip()
         if typed != before["Name"] and item.image and not (item.group and not plan.assets[item.group].is_new):
             changes[item.source_key] = typed
-
-    collect_images(plan, cfg)
-    if state.get("collector"):
-        return
-    choices, pending = file_choices(plan, cfg, local_files)
     if changes or pending:
         if st.button("Apply changes", type="primary"):
             for key, typed in changes.items():
@@ -487,10 +506,14 @@ def review(plan: Plan, cfg: Config, naming, local_files: list) -> None:
     what = f"adds {plural(new, 'new image')} to {cfg.repository.assets_dir} on GitHub" if direct else (
         f"uploads {plural(new, 'new image')} to the {branch} branch") if push else (
         f"saves {plural(new, 'new image')} on the {branch} branch on this computer, without uploading")
-    st.caption((f"This {what} and makes an updated copy of your book. " if new else
-                "This makes an updated copy of your book. ") + "Your original file is not changed."
+    st.subheader("6. Confirm and upload")
+    st.caption("Nothing has been uploaded yet. " + (f"Confirming {what} and makes an updated copy of your book. " if new else
+                "Confirming makes an updated copy of your book. ") + "Your original file is not changed."
                + (" Links that need attention stay as they are." if waiting else ""))
-    if st.button("Update my book", type="primary", disabled=not ready):
+    checked = st.checkbox("I checked the images, names and places. They are right.",
+                          key=f"checked_{state.version}", disabled=not ready)
+    label = f"Upload {plural(new, 'image')} and update my book" if new and push else "Update my book"
+    if st.button(label, type="primary", disabled=not (ready and checked)):
         if cfg.naming.strategy != naming.strategy:
             saved = current_config()  # remember the choice for next time
             saved.naming.strategy = naming.strategy
@@ -498,6 +521,44 @@ def review(plan: Plan, cfg: Config, naming, local_files: list) -> None:
         state.problem = None
         start_job("execute", cfg, lambda engine: engine.execute(plan, push=push), run_id=plan.run_id)
         st.rerun()
+
+
+def image_cards(plan: Plan, cfg: Config) -> None:
+    """Every image at a size that can be judged, beside its place in the book."""
+    shown = [i for i in plan.items if i.image and i.group]
+    if not shown:
+        return
+    docs = {d.doc_id: d for d in plan.documents}
+    texts = {d: decode_document(docs[d].data).text for d in {o.doc_id for i in shown for o in i.occurrences}}
+    for n, item in enumerate(shown):
+        asset = plan.assets[item.group]
+        with st.container(border=True):
+            picture, facts = st.columns([1, 1])
+            if preview := large_preview(cfg.workspace, item.image.sha256):
+                picture.image(preview, width="stretch")
+            facts.markdown("**Name**")
+            facts.text(asset.filename)
+            facts.markdown("**Place in the book**")
+            for occ in item.occurrences[:3]:
+                place = place_of(texts[occ.doc_id], occ)
+                where = f"{docs[occ.doc_id].name}, line {place.line}"
+                facts.text(where + (f", under: {place.heading}" if place.heading else ""))
+                facts.text(f"{place.before} [ THIS IMAGE ] {place.after}".strip())
+            if len(item.occurrences) > 3:
+                facts.caption(f"And {len(item.occurrences) - 3} more places.")
+            if not asset.is_new:
+                facts.caption("Already on GitHub, so it is not uploaded again.")
+            for note in [*item.notes, *asset.notes]:
+                facts.caption(note)
+            open_, wrong = facts.columns(2)
+            if open_.button("Open original", key=f"original_{state.version}_{n}", width="stretch"):
+                webbrowser.open(item.source_key)
+            if wrong.button("Wrong image", key=f"wrong_{state.version}_{n}", width="stretch"):
+                Store(cfg.workspace).remove(item.source_key)
+                state.matches.pop(item.source_key, None)
+                state.wrong.add(item.source_key)
+                state.recheck = True
+                st.rerun()
 
 
 def collect_images(plan: Plan, cfg: Config) -> None:
@@ -523,13 +584,6 @@ def collect_images(plan: Plan, cfg: Config) -> None:
                 else:
                     webbrowser.open(state.collector.current)
                     st.rerun()
-    saved = [i.source_key for i in plan.items if i.image and (i.local_name or "") and Store(cfg.workspace).get(
-        i.source_key)]
-    if saved and st.button("Wrong image? Save them again"):
-        for key in saved:
-            Store(cfg.workspace).remove(key)
-        state.recheck = True
-        st.rerun()
 
 
 @st.fragment(run_every=1)
@@ -605,6 +659,7 @@ def result_screen() -> None:
     if back.button("New book", width="stretch"):
         state.resume, state.plan, state.problem = None, None, None
         state.matches, state.skip, state.overrides, state.picked = {}, set(), {}, {}
+        state.wrong = set()
         state.folders = None  # look for projects added since
         go("main")
     if state.get("problem"):
@@ -799,7 +854,7 @@ def lines_field(label: str, values: list[str], help_text: str | None = None, hos
 def main() -> None:
     st.set_page_config(page_title="Asset Migrator", page_icon=":material/photo_library:")
     collect_job()
-    for name, value in (("version", 0), ("matches", {}), ("skip", set()), ("overrides", {}), ("picked", {})):
+    for name, value in (("version", 0), ("matches", {}), ("skip", set()), ("wrong", set()), ("overrides", {}), ("picked", {})):
         state.setdefault(name, value)
     try:
         cfg = current_config()

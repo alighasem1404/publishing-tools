@@ -44,6 +44,7 @@ class PlanOptions:
     local_files: list[LocalFile] = field(default_factory=list)
     matches: dict[str, str] = field(default_factory=dict)  # source key -> LocalFile id
     skip: set[str] = field(default_factory=set)
+    wrong: set[str] = field(default_factory=set)  # the image found for these is wrong
     overrides: dict[str, str] = field(default_factory=dict)  # source key -> typed filename
     session: ImportSession = field(default_factory=ImportSession)
     names: dict[str, str] = field(default_factory=dict)  # name list: source key -> name
@@ -202,6 +203,8 @@ class Migrator:
                     self._use_file(item, file, "matched by you")
                 else:
                     self._fail(item, f"The chosen file is missing: {options.matches[key]}")
+            elif key in options.wrong:
+                self._fail(item, "You marked the image as wrong. Save or choose the right one.")
             elif named.from_list and (file := named.local_file(key)):
                 self._use_file(item, file, "matched by name")
             elif named.replaces_earlier(key, self.manifest, known):

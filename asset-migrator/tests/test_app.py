@@ -54,6 +54,15 @@ def press(at, label):
     return settle(at.run())
 
 
+def upload(at):
+    """Confirm the check, then upload."""
+    go = next(b for b in at.button if b.label.endswith("pdate my book"))
+    assert go.disabled, "nothing may start before the user confirms"
+    next(c for c in at.checkbox if c.label.startswith("I checked")).check()
+    at.run()
+    return press(at, go.label)
+
+
 def labels(at):
     return [b.label for b in at.button]
 
@@ -70,9 +79,9 @@ def test_first_start_only_asks_to_sign_in(app, repos, tmp_path):
     at = press(at, "Sign in")
     assert at.title[0].value == "Asset Migrator" and at.success
     project = at.selectbox(key="project")
-    assert project.value is None and project.options == ["assets/img", "New project"]
+    assert project.value is None and project.options == ["+ New project", "assets/img"]
     assert at.radio(key="naming_style").value is None  # the user has to choose
-    project.select_index(1)
+    project.select_index(0)
     at.run()
     at.text_input(key="new_project").set_value("ASSETS/img")
     assert not at.run().exception
@@ -84,7 +93,7 @@ def test_alt_text(ready, tmp_path, repos):
     (tmp_path / "images/castle_gate.png").rename(tmp_path / "images/Castle gate.png")
     at.radio(key="naming_style").set_value("alt_text")
     at = press(at.run(), "Check my book")
-    at = press(at, "Update my book")
+    at = upload(at)
     assert at.title[0].value == "Your updated book" and at.success
     assert updated_book(tmp_path) == "![Castle gate](/assets/img/castle-gate.png)"
     assert "castle-gate.png" in git(repos[0], "ls-tree", "-r", "--name-only", "asset-migrator/migration")
@@ -107,8 +116,8 @@ def test_name_list_with_an_unknown_link(ready, tmp_path):
     pick.set_value("tower")
     next(b for b in at.button if b.label == "Continue").click()
     at = settle(at.run())
-    assert "Update my book" in labels(at)
-    press(at, "Update my book")
+    assert "Upload 2 images and update my book" in labels(at)
+    upload(at)
     assert updated_book(tmp_path) == "![](/assets/img/castle.png)\n![](/assets/img/tower.png)"
 
 
@@ -120,7 +129,7 @@ def test_link_left_without_a_name_stays(ready, tmp_path):
     at.text_area(key="list_names").set_value("castle")
     at = press(at.run(), "Check my book")
     at = press(at, "Continue")
-    at = press(at, "Update my book")
+    at = upload(at)
     assert at.warning and updated_book(tmp_path) == f"![](/assets/img/castle.png)\n![]({MJ2})"
     at = press(at, "Continue")  # carry on later with the same book
     assert any("Continuing" in i.value for i in at.info)
@@ -135,7 +144,7 @@ def test_uncertain_file_is_chosen_by_hand(ready, tmp_path):
     assert "likely" in pick.options[1]
     pick.select_index(1)
     at = press(at.run(), "Apply changes")
-    at = press(at, "Update my book")
+    at = upload(at)
     assert updated_book(tmp_path) == "![Gate](/assets/img/gate.png)"
 
 
@@ -157,6 +166,25 @@ def test_app_opens_images_and_picks_up_saved_files(ready, tmp_path, monkeypatch)
             at.run()
     assert opened == [MJ, MJ2]
     at = settle(at)
-    press(at, "Update my book")
+    upload(at)
     assert updated_book(tmp_path) == ("![Castle gate](/assets/img/castle-gate.png)\n"
                                       "![Old tower](/assets/img/old-tower.png)")
+
+
+def test_wrong_image_is_replaced_before_anything_is_uploaded(ready, tmp_path, repos):
+    before = git(repos[0], "for-each-ref")
+    at = ready(f"# Keep\n\nThe old gate.\n\n![Castle]({MJ})\n\nIt creaks.", Castle=image(), right=image("green"))
+    at.radio(key="naming_style").set_value("alt_text")
+    at = press(at.run(), "Check my book")
+    shown = " ".join(t.value for t in at.text)
+    assert "castle.png" in shown and "line 5, under: Keep" in shown
+    assert "The old gate. [ THIS IMAGE ] It creaks." in shown
+    at = press(at, "Wrong image")
+    assert not any(c.label.startswith("I checked") and not c.disabled for c in at.checkbox)
+    pick = next(s for s in at.selectbox if s.label == "File for image 1")
+    pick.set_value("right.png")
+    at = press(at.run(), "Apply changes")
+    assert git(repos[0], "for-each-ref") == before
+    upload(at)
+    assert git(repos[0], "rev-parse", "asset-migrator/migration:assets/img/castle.png") == git(
+        repos[0], "hash-object", str(tmp_path / "images/right.png"))
