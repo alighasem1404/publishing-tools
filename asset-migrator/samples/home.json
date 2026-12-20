@@ -1,0 +1,8 @@
+{
+  "title": "The Sunken Keep",
+  "hero": { "image": "https://cdn.midjourney.com/a1b2c3d4-1111-4222-8333-444455556666/0_1.png", "alt": "Sunset over mountains" },
+  "sections": [
+    { "body": "Intro\n\n![Castle gate](https://cdn.midjourney.com/a1b2c3d4-1111-4222-8333-444455556667/0_0.png)", "order": 1.0 }
+  ],
+  "docs": "https://example.com/a.png"
+}

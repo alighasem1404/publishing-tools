@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Publishing Tools</title>
+<meta name="description" content="Small apps that speed up publishing.">
+<style>
+:root { color-scheme: light dark; --bg: #f7f9fb; --text: #16222c; --soft: #52626f; --accent: #1f5f8b; --on: #fff; --line: #d5dee5; }
+@media (prefers-color-scheme: dark) { :root { --bg: #12181d; --text: #eaf0f4; --soft: #a3b2bd; --accent: #8cc4ea; --on: #10202c; --line: #2d3942; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 1.0625rem/1.6 "Segoe UI", system-ui, sans-serif; }
+main { max-width: 44rem; margin: 0 auto; padding: 4rem 1.25rem; }
+h1 { font-size: clamp(2.2rem, 7vw, 3.25rem); line-height: 1.1; margin: 0 0 1rem; text-wrap: balance; }
+h2 { font-size: 1.35rem; margin: 3rem 0 .75rem; }
+.lead { font-size: 1.2rem; margin: 0 0 2rem; }
+.get { display: inline-block; background: var(--accent); color: var(--on); font-size: 1.15rem; font-weight: 600; padding: .85rem 1.6rem; border-radius: .5rem; text-decoration: none; }
+.get:hover { filter: brightness(1.1); }
+a { color: var(--accent); }
+a:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.note { color: var(--soft); margin: .75rem 0 0; }
+img { display: block; width: 100%; height: auto; margin-top: 3rem; border: 1px solid var(--line); border-radius: .5rem; }
+li { margin: .5rem 0; }
+footer { margin-top: 3rem; padding-top: 1.25rem; border-top: 1px solid var(--line); color: var(--soft); }
+.tool { padding: 1.75rem 0; border-top: 1px solid var(--line); }
+.tool h2 { margin: 0 0 .5rem; font-size: 1.6rem; }
+.tool p { margin: 0 0 1.25rem; }
+.tool .more { display: inline-block; margin: .75rem 0 0 1.25rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Publishing Tools</h1>
+  <p class="lead">Small apps that speed up publishing. Download one and open it.</p>
+  <section class="tool">
+    <h2>Asset Migrator</h2>
+    <p>Move the Midjourney images in your book to your own GitHub folder, and update every link in one go.</p>
+    <a class="get" href="https://github.com/alighasem1404/publishing-tools/releases/download/asset-migrator-v0.1.0/Asset-Migrator.exe">Download for Windows</a>
+    <a class="more" href="asset-migrator/">How to start</a>
+  </section>
+  <footer><a href="https://github.com/alighasem1404/publishing-tools">Source code</a></footer>
+</main>
+</body>
+</html>

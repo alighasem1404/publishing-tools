@@ -1,0 +1,135 @@
+"""The screens, driven through Streamlit's test runner."""
+
+import time
+from pathlib import Path
+
+import pytest
+from streamlit.testing.v1 import AppTest
+
+from asset_migrator.config import load_config, save_config
+from conftest import JOB, MJ, MJ2, git, image
+
+APP = str(Path(__file__).parent.parent / "app.py")
+
+
+@pytest.fixture
+def app(tmp_path, monkeypatch):
+    monkeypatch.setenv("ASSET_MIGRATOR_CONFIG", str(tmp_path / "config.yaml"))
+    return lambda: AppTest.from_file(APP, default_timeout=60).run()
+
+
+@pytest.fixture
+def ready(cfg, tmp_path, app):
+    """The app after setup, with a book dropped and an image folder given."""
+    cfg.naming.strategy = None
+    cfg.urls.relative_to = "site_root"
+    save_config(cfg, tmp_path / "config.yaml")
+    folder = tmp_path / "images"
+    folder.mkdir()
+
+    def start(book: str, **images: bytes):
+        for name, data in images.items():
+            (folder / f"{name}.png").write_bytes(data)
+        at = app()
+        next(u for u in at.get("file_uploader") if "Markdown" in u.label).set_value(
+            ("home.md", book.encode(), "text/markdown"))
+        next(t for t in at.text_input if "folder" in t.label).set_value(str(folder))
+        return at.run()
+
+    return start
+
+
+def settle(at):
+    deadline = time.time() + 60
+    while "job" in at.session_state and at.session_state["job"]:
+        assert time.time() < deadline, "the background job did not finish"
+        time.sleep(0.2)
+        at.run()
+    assert not at.exception, at.exception
+    return at
+
+
+def press(at, label):
+    next(b for b in at.button if b.label == label).click()
+    return settle(at.run())
+
+
+def labels(at):
+    return [b.label for b in at.button]
+
+
+def updated_book(tmp_path) -> str:
+    return next((tmp_path / "workspace/output").glob("*/home.md")).read_text()
+
+
+def test_first_start_needs_only_one_link(app, repos, tmp_path):
+    at = app()
+    assert at.title[0].value == "Connect your GitHub images" and not at.exception
+    at.text_input(key="setup_link").set_value("https://example.com/img/existing.png")
+    at = press(at.run(), "Connect")
+    at.text_input(key="setup_repo").set_value(repos[0].as_uri())
+    at = press(at.run(), "Connect")
+    assert at.title[0].value == "Asset Migrator" and at.success
+    assert load_config(tmp_path / "config.yaml").repository.assets_dir == "assets/img"
+    assert at.radio(key="naming_style").value is None  # the user has to choose
+    assert next(b for b in at.button if b.label == "Check my book").disabled
+
+
+def test_alt_text(ready, tmp_path, repos):
+    at = ready(f"![Castle gate]({MJ})", castle_gate=image())
+    (tmp_path / "images/castle_gate.png").rename(tmp_path / "images/Castle gate.png")
+    at.radio(key="naming_style").set_value("alt_text")
+    at = press(at.run(), "Check my book")
+    at = press(at, "Update my book")
+    assert at.title[0].value == "Your updated book" and at.success
+    assert updated_book(tmp_path) == "![Castle gate](/assets/img/castle-gate.png)"
+    assert "castle-gate.png" in git(repos[0], "ls-tree", "-r", "--name-only", "asset-migrator/migration")
+    assert load_config(tmp_path / "config.yaml").naming.strategy == "alt_text"
+
+
+def test_name_list_with_an_unknown_link(ready, tmp_path):
+    at = ready(f"![]({MJ})\n![]({MJ2})", castle=image(), tower=image("green"), gate=image("pink"))
+    at.radio(key="naming_style").set_value("name_list")
+    at.run()
+    at.text_area(key="list_links").set_value(f"{MJ}\nhttps://cdn.midjourney.com/wrong.png")
+    at.text_area(key="list_names").set_value("castle")
+    at.run()
+    assert any("2 links and 1 names" in w.value for w in at.warning)
+    at.text_area(key="list_names").set_value("castle\ntower")
+    at = press(at.run(), "Check my book")
+    pick = at.selectbox(key=f"pick_{MJ2}")
+    assert pick.options == ["tower"] and pick.value is None
+    assert any("Names left" in m.value and "tower" in m.value for m in at.markdown)
+    pick.set_value("tower")
+    next(b for b in at.button if b.label == "Continue").click()
+    at = settle(at.run())
+    assert "Update my book" in labels(at)
+    press(at, "Update my book")
+    assert updated_book(tmp_path) == "![](/assets/img/castle.png)\n![](/assets/img/tower.png)"
+
+
+def test_link_left_without_a_name_stays(ready, tmp_path):
+    at = ready(f"![]({MJ})\n![]({MJ2})", castle=image())
+    at.radio(key="naming_style").set_value("name_list")
+    at.run()
+    at.text_area(key="list_links").set_value(MJ)
+    at.text_area(key="list_names").set_value("castle")
+    at = press(at.run(), "Check my book")
+    at = press(at, "Continue")
+    at = press(at, "Update my book")
+    assert at.warning and updated_book(tmp_path) == f"![](/assets/img/castle.png)\n![]({MJ2})"
+    at = press(at, "Continue")  # carry on later with the same book
+    assert any("Continuing" in i.value for i in at.info)
+    assert at.radio(key="naming_style").value == "name_list"
+
+
+def test_uncertain_file_is_chosen_by_hand(ready, tmp_path):
+    at = ready(f"![Gate]({MJ})", **{f"me_{JOB}_1": image()})
+    at.radio(key="naming_style").set_value("alt_text")
+    at = press(at.run(), "Check my book")
+    pick = next(s for s in at.selectbox if s.label == "File for image 1")
+    assert "likely" in pick.options[1]
+    pick.select_index(1)
+    at = press(at.run(), "Apply changes")
+    at = press(at, "Update my book")
+    assert updated_book(tmp_path) == "![Gate](/assets/img/gate.png)"

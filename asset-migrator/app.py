@@ -1,0 +1,711 @@
+"""Asset Migrator's screens. The engine in asset_migrator does the work."""
+
+from __future__ import annotations
+
+import base64
+import copy
+import hashlib
+import io
+import os
+import subprocess
+import sys
+import threading
+import traceback
+import webbrowser
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+
+import streamlit as st
+from PIL import Image
+
+from asset_migrator.config import Config, ConfigError, config_from_dict, load_config, save_config
+from asset_migrator.connect import NeedRepository, connect
+from asset_migrator.git_sync import GitRepo, find_git
+from asset_migrator.manifest import Manifest
+from asset_migrator.models import Cancelled, Document, MigratorError, Plan
+from asset_migrator.namelist import match_names, parse_name_list
+from asset_migrator.pipeline import Migrator, PlanOptions, make_documents
+from asset_migrator.providers.local_files import from_bytes, load_path, load_zip
+from asset_migrator.reporter import item_rows, redact_url, zip_outputs
+from asset_migrator.url_resolver import UrlResolver
+
+CONFIG_PATH = Path(os.environ.get("ASSET_MIGRATOR_CONFIG") or Path(__file__).parent / "config.yaml")
+URL_MODES = {"public_base": "Full public address (GitHub Pages, CDN or your site)",
+             "relative": "Relative path inside the same site or repository",
+             "raw_github": "Raw GitHub address (public repositories only)"}
+NAMING = {"alt_text": "Use each image's alt text", "name_list": "Use my list of links and names"}
+STATUS_TEXT = {"replaced": "Done", "failed": "Needs attention", "pending_deployment": "Waiting for your site",
+               "committed": "Saved, not uploaded", "pushed": "Uploaded, not confirmed", "planned": "New",
+               "reused": "Already uploaded"}
+SKIP = "\0skip"
+state = st.session_state
+
+
+# --- background work -------------------------------------------------------
+
+@dataclass
+class Job:
+    """A plan or migration running beside the page, so Stop keeps working."""
+
+    kind: str
+    stage: str = "Starting"
+    done: int = 0
+    total: int = 0
+    stop: threading.Event = field(default_factory=threading.Event)
+    finished: threading.Event = field(default_factory=threading.Event)
+    result: object = None
+    error: str | None = None
+    context: dict = field(default_factory=dict)
+
+    def progress(self, stage: str, done: int, total: int) -> None:
+        self.stage, self.done, self.total = stage, done, total
+
+
+def start_job(kind: str, cfg: Config, work, **context) -> None:
+    job = Job(kind, context=context)
+
+    def run() -> None:
+        try:
+            job.result = work(Migrator(cfg, progress=job.progress, cancelled=job.stop.is_set))
+        except Cancelled as exc:
+            job.error = str(exc)
+        except MigratorError as exc:
+            job.error = str(exc)
+        except Exception as exc:
+            traceback.print_exc()
+            job.error = f"Unexpected problem ({type(exc).__name__}). Details are in the terminal window."
+        finally:
+            job.finished.set()
+
+    state.job = job
+    threading.Thread(target=run, daemon=True).start()
+
+
+@st.fragment(run_every=0.5)
+def job_panel() -> None:
+    job: Job = state.job
+    if job.finished.is_set():
+        st.rerun()
+    st.subheader("Checking your book" if job.kind == "plan" else "Updating your book")
+    st.progress(job.done / job.total if job.total else 0.0,
+                text=f"{job.stage}{f': {job.done} of {job.total}' if job.total else ''}")
+    if job.stop.is_set():
+        st.caption("Stopping after the current step.")
+    elif st.button("Stop"):
+        job.stop.set()
+
+
+def collect_job() -> None:
+    """Move a finished job's outcome into the page state."""
+    job: Job | None = state.get("job")
+    if not job or not job.finished.is_set():
+        return
+    state.job, state.problem = None, job.error
+    if job.kind == "plan":
+        state.plan, state.plan_key = job.result, job.context["key"]
+        state.version = state.get("version", 0) + 1
+    else:
+        state.plan, state.resume = None, None
+        state.run_id = job.context["run_id"]
+        state.view = "result"
+
+
+# --- shared pieces ---------------------------------------------------------
+
+def current_config() -> Config:
+    if CONFIG_PATH.exists():
+        return load_config(CONFIG_PATH)
+    cfg = config_from_dict({})
+    cfg.workspace = str(CONFIG_PATH.resolve().parent / "workspace")
+    return cfg
+
+
+def go(view: str) -> None:
+    state.view = view
+    st.rerun()
+
+
+def plural(count: int, word: str) -> str:
+    return f"{count} {word}{'' if count == 1 else 's'}"
+
+
+def option_index(options: list, value) -> int | None:
+    return options.index(value) if value in options else None
+
+
+@st.cache_data(max_entries=2000, show_spinner=False)
+def thumbnail(workspace: str, sha256: str) -> str | None:
+    """Small data URI made from the cached, already validated image."""
+    data = Manifest(workspace).image_bytes(sha256)
+    if not data:
+        return None
+    with Image.open(io.BytesIO(data)) as image:
+        small = image.convert("RGBA")
+        small.thumbnail((96, 96))
+        buffer = io.BytesIO()
+        small.save(buffer, "PNG")
+    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+
+
+# --- first start ------------------------------------------------------------
+
+def git_screen() -> None:
+    st.title("One thing to install")
+    st.write("Asset Migrator uses Git, a free program, to upload images to GitHub.")
+    if sys.platform == "win32" and st.button("Install Git", type="primary"):
+        with st.spinner("Installing. Windows may ask for permission."):
+            try:
+                subprocess.run(["winget", "install", "--id", "Git.Git", "-e", "--source", "winget",
+                                "--accept-source-agreements", "--accept-package-agreements"],
+                               capture_output=True, timeout=1200)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if find_git():
+            st.rerun()
+        st.error("Git could not be installed automatically. Download it below, then come back.")
+    if st.button("Open the Git download page"):
+        webbrowser.open("https://git-scm.com/downloads")
+    if st.button("I have installed it"):
+        st.rerun()
+
+
+def setup_screen() -> None:
+    cfg = current_config()
+    st.title("Connect your GitHub images")
+    st.write("Paste the link of one image on your GitHub that already works. The app finds the repository, "
+             "the folder and the link style from it.")
+    link = st.text_input("Link of a working image", key="setup_link",
+                         placeholder="https://raw.githubusercontent.com/you/your-images/main/images/cover.png")
+    repository = ""
+    if state.get("ask_repository"):
+        repository = st.text_input("GitHub repository", key="setup_repo", placeholder="you/your-images")
+    st.caption("New images go to a separate branch, so your main branch is never changed. "
+               "GitHub may open a sign-in window the first time.")
+    left, right = st.columns([1, 3])
+    if left.button("Connect", type="primary", disabled=not link.strip()):
+        try:
+            with st.spinner("Connecting. The first time can take a minute."):
+                done = connect(cfg, link, repository)
+        except NeedRepository as exc:
+            state.ask_repository, state.setup_error = True, str(exc)
+            st.rerun()
+        except MigratorError as exc:
+            state.setup_error = str(exc)
+        else:
+            save_config(done, CONFIG_PATH)
+            state.setup_error, state.ask_repository, state.plan = None, False, None
+            state.notice = f"Connected. Images will go to the {done.repository.assets_dir} folder."
+            go("main")
+    if not cfg.problems(need_naming=False) and right.button("Cancel"):
+        go("main")
+    if state.get("setup_error"):
+        st.warning(state.setup_error)
+    with st.expander("Set everything up by hand"):
+        advanced_settings()
+
+
+# --- main screen --------------------------------------------------------------
+
+def main_screen() -> None:
+    cfg = current_config()
+    title, history, settings = st.columns([6, 1.2, 1.2], vertical_alignment="center")
+    title.title("Asset Migrator")
+    if history.button("History", width="stretch"):
+        go("result")
+    if settings.button("Settings", width="stretch"):
+        go("setup")
+    if notice := state.pop("notice", None):
+        st.success(notice)
+    if state.get("problem"):
+        st.error(state.problem)
+
+    resume = state.get("resume")
+    if resume:
+        st.info("Continuing: " + ", ".join(d.name for d in resume["documents"]))
+        if st.button("Start with another book"):
+            state.resume, state.plan = None, None
+            st.rerun()
+        documents = resume["documents"]
+    else:
+        documents = book_input(cfg)
+    local_files = images_input(cfg)
+    naming, listed = naming_input(cfg, resume)
+
+    if state.get("job"):  # the inputs stay above, so they keep their files
+        job_panel()
+        return
+    ready = bool(documents) and naming.strategy is not None and (listed is None or not listed.problem)
+    list_key = repr(listed)
+    if state.get("list_key") != list_key:
+        state.list_key, state.picked, state.unnamed_ok = list_key, {}, False
+    key = hashlib.sha256(repr((
+        [(d.name, d.repo_path, hashlib.sha256(d.data).hexdigest()) for d in documents],
+        [(f.file_id, f.size) for f in local_files], naming, cfg, list_key)).encode()).hexdigest()
+
+    def check() -> None:
+        """Pair names first, and ask about links the list does not cover."""
+        names: dict[str, str] = {}
+        if naming.strategy == "name_list":
+            if resume and listed is None:
+                names = resume["options"].names
+            else:
+                found = Migrator(cfg).scan(documents)
+                keys = list(dict.fromkeys(o.source_key for o in found.occurrences))
+                match = match_names(keys, listed, cfg.sources.allowed_hosts)
+                picked = {k: v for k, v in state.picked.items() if k in match.unnamed}
+                missing = [k for k in match.unnamed if k not in picked]
+                if missing and not state.unnamed_ok:
+                    names_dialog(match.unnamed, match.left_over)
+                    return
+                names = match.names | picked
+        options = PlanOptions(naming, local_files, dict(state.setdefault("matches", {})),
+                              set(state.setdefault("skip", set())), dict(state.setdefault("overrides", {})),
+                              names=names)
+        docs = copy.deepcopy(documents)
+        state.problem = None
+        start_job("plan", cfg, lambda engine: engine.plan(docs, options), key=key)
+        st.rerun()
+
+    if st.button("Check my book", type="primary" if not state.get("plan") else "secondary", disabled=not ready):
+        state.unnamed_ok = False  # ask again about links that were left without a name
+        check()
+    elif state.pop("recheck", False):
+        check()
+    plan: Plan | None = state.get("plan")
+    if plan and state.plan_key != key:
+        st.info("You changed something above. Check the book again.")
+    elif plan:
+        review(plan, cfg, naming, local_files)
+
+
+def book_input(cfg: Config) -> list[Document]:
+    st.subheader("1. Your book")
+    uploads = st.file_uploader("Drop your Markdown, JSON or HTML file", accept_multiple_files=True,
+                               type=["md", "markdown", "json", "html", "htm"], key="content_files")
+    rows = [(u.name, u.getvalue(), None) for u in uploads]
+    if rows and (cfg.repository.commit_content or (
+            cfg.urls.mode == "relative" and cfg.urls.relative_to == "content_file")):
+        with st.expander("Where these files are in the repository"):
+            st.caption("Leave empty to find each file automatically by its exact contents.")
+            rows = [(name, data, st.text_input(name, key=f"path_{i}_{name}", placeholder=f"content/{name}").strip())
+                    for i, (name, data, _) in enumerate(rows)]
+    return make_documents(rows)
+
+
+def images_input(cfg: Config) -> list:
+    st.subheader("2. Your images")
+    uploads = st.file_uploader("Drop the images, or one ZIP file", accept_multiple_files=True,
+                               type=["png", "jpg", "jpeg", "webp", "gif", "zip"], key="image_files")
+    folder = st.text_input("Or paste a folder on this computer", key="image_path",
+                           placeholder=r"C:\Users\you\Pictures\book-images").strip().strip('"')
+    st.caption("Skip this step if the images are already in your GitHub folder.")
+    files: list = []
+    try:
+        for upload in uploads:
+            data = upload.getvalue()
+            files += load_zip(data, upload.name, cfg.limits) if upload.name.lower().endswith(".zip") else [
+                from_bytes(upload.name, data)]
+        if folder:
+            files += load_path(folder, cfg.limits)
+    except MigratorError as exc:
+        st.error(str(exc))
+        return []
+    unique: dict[str, object] = {}
+    for file in files:
+        base, n = file.file_id, 1
+        while file.file_id in unique:
+            n += 1
+            file.file_id = f"{base} ({n})"
+        unique[file.file_id] = file
+    if files:
+        st.caption(f"{plural(len(files), 'image')} found.")
+    return list(unique.values())
+
+
+def naming_input(cfg: Config, resume: dict | None):
+    """The two naming choices. Nothing is chosen until the user has picked once."""
+    st.subheader("3. Image names")
+    saved = resume["options"].naming if resume else cfg.naming
+    keys = list(NAMING)
+    strategy = st.radio("How should the images be named?", keys, format_func=NAMING.get, key="naming_style",
+                        index=option_index(keys, saved.strategy), label_visibility="collapsed")
+    naming = replace(saved, strategy=strategy)
+    if strategy == "alt_text":
+        st.caption("Example: alt text \"Castle at night\" becomes castle-at-night.png. "
+                   "Images without alt text are numbered.")
+    if strategy != "name_list":
+        return naming, None
+    if resume and resume["options"].names and not st.checkbox("Change the name list"):
+        return naming, None
+    left, right = st.columns(2)
+    links = left.text_area("Links, one per line", key="list_links", height=220)
+    names = right.text_area("Names, one per line", key="list_names", height=220)
+    listed = parse_name_list(links, names)
+    if not listed.pairs and not listed.problem:
+        listed.problem = "Paste your links and names. The first name belongs to the first link, and so on."
+        st.caption(listed.problem)
+    elif listed.problem:
+        st.warning(listed.problem)
+    else:
+        link, name = listed.pairs[0]
+        st.caption(f"{plural(len(listed.pairs), 'pair')}. First: {name} is {redact_url(link)[-48:]}")
+    return naming, listed
+
+
+@st.dialog("Some links have no name", width="large")
+def names_dialog(unnamed: list[str], left_over: list[str]) -> None:
+    """Let the user look at each link and pick one of the names still free."""
+    count = plural(len(unnamed), "link")
+    st.write(f"{count} in your book {'is' if len(unnamed) == 1 else 'are'} not in your list. "
+             "Open each one in your browser, then pick its name.")
+    chosen = {k: state.get(f"pick_{k}") or state.picked.get(k) for k in unnamed}
+    for n, key in enumerate(unnamed, 1):
+        others = {(v or "").casefold() for k, v in chosen.items() if k != key}
+        options = [name for name in left_over if name.casefold() not in others]
+        mine = chosen[key]
+        if mine and mine not in options:
+            options.append(mine)
+        show, pick = st.columns([3, 2], vertical_alignment="bottom")
+        show.code(redact_url(key), language=None, wrap_lines=True)
+        if show.button("Open image", key=f"open_{n}"):
+            webbrowser.open(key)
+        chosen[key] = pick.selectbox(
+            f"Name for link {n}", options, index=option_index(options, mine), key=f"pick_{key}",
+            placeholder="Pick a name" if options else "Type a name",
+            accept_new_options=not left_over)  # typing only when the list has no names to pick
+    taken = {(v or "").casefold() for v in chosen.values()}
+    free = [name for name in left_over if name.casefold() not in taken]
+    st.markdown("**Names left:** " + (", ".join(f"`{n.replace('`', '')}`" for n in free) if free else "none"))
+    given = [v.casefold() for v in chosen.values() if v]
+    twice = len(given) != len(set(given))
+    if twice:
+        st.warning("Two links have the same name. Give each link its own name.")
+    open_links = sum(not v for v in chosen.values())
+    if open_links:
+        st.caption(f"{plural(open_links, 'link')} without a name will stay unchanged in your book.")
+    if st.button("Continue", type="primary", disabled=twice):
+        state.picked = {k: v for k, v in chosen.items() if v}
+        state.unnamed_ok, state.recheck = True, True
+        st.rerun()
+
+
+# --- review and start -----------------------------------------------------------
+
+def review(plan: Plan, cfg: Config, naming, local_files: list) -> None:
+    st.subheader("4. Check and start")
+    names = {d.doc_id: d.name for d in plan.documents}
+    for doc_id, why in plan.scan.errors.items():
+        st.error(f"{names[doc_id]}: {why}")
+    for warning in plan.warnings:
+        st.caption(warning)
+    if not plan.items:
+        st.info(f"No image links from {', '.join(cfg.sources.allowed_hosts)} were found. "
+                "Add other hosts in Settings if your book uses them.")
+        return
+    new = sum(a.is_new for a in plan.assets.values())
+    ready, waiting = len(plan.ready), len(plan.unresolved)
+    st.write(f"**{plural(ready, 'image')} ready**" + (f", **{waiting} still need attention**" if waiting else ""))
+    table = [{
+        "Image": thumbnail(cfg.workspace, item.image.sha256) if item.image else None,
+        "Name": row["filename"] or "", "Status": STATUS_TEXT.get(item.status, item.status),
+        "Note": row["error"] or "; ".join(row["notes"]), "Old link": row["source_url"],
+    } for item, row in zip(plan.items, item_rows(plan))]
+    edited = st.data_editor(
+        table, hide_index=True, width="stretch", key=f"table_{state.version}",
+        disabled=["Image", "Status", "Note", "Old link"],
+        column_config={"Image": st.column_config.ImageColumn(width="small"),
+                       "Name": st.column_config.TextColumn(help="Click a name to change it.")})
+    changes = {}
+    for item, before, after in zip(plan.items, table, edited):
+        typed = (after["Name"] or "").strip()
+        if typed != before["Name"] and item.image and not (item.group and not plan.assets[item.group].is_new):
+            changes[item.source_key] = typed
+
+    choices, pending = file_choices(plan, cfg, local_files)
+    if changes or pending:
+        if st.button("Apply changes", type="primary"):
+            for key, typed in changes.items():
+                state.overrides.pop(key, None)
+                if typed:
+                    state.overrides[key] = typed
+            state.matches = {k: v for k, v in choices.items() if v != SKIP}
+            state.skip = {k for k, v in choices.items() if v == SKIP}
+            state.recheck = True
+            st.rerun()
+        return
+    push = cfg.repository.push_enabled
+    branch = cfg.repository.work_branch
+    what = f"uploads {plural(new, 'new image')} to the {branch} branch" if push else (
+        f"saves {plural(new, 'new image')} on the {branch} branch on this computer, without uploading")
+    st.caption((f"This {what} and makes an updated copy of your book. " if new else
+                "This makes an updated copy of your book. ") + "Your original file is not changed."
+               + (" Links that need attention stay as they are." if waiting else ""))
+    if st.button("Update my book", type="primary", disabled=not ready):
+        if cfg.naming.strategy != naming.strategy:
+            saved = current_config()  # remember the choice for next time
+            saved.naming.strategy = naming.strategy
+            save_config(saved, CONFIG_PATH)
+        state.problem = None
+        start_job("execute", cfg, lambda engine: engine.execute(plan, push=push), run_id=plan.run_id)
+        st.rerun()
+
+
+def file_choices(plan: Plan, cfg: Config, local_files: list) -> tuple[dict, bool]:
+    """Pick a file for images that could not be matched safely."""
+    chosen = dict(state.matches) | {k: SKIP for k in state.skip}
+    nameless = {i.source_key for i in plan.items if plan.naming["strategy"] == "name_list"
+                and i.source_key not in plan.names}
+    missing = [i for i in plan.items if (not i.image and i.source_key not in nameless) or i.source_key in chosen]
+    if not missing:
+        return chosen, False
+    if not local_files:
+        st.info("Some images have no file. Save them from your browser with the names shown in the table, "
+                "add them in step 2, then check the book again.")
+        return chosen, False
+    with st.expander(f"Choose files for {plural(len(missing), 'image')}", expanded=True):
+        if not cfg.sources.trust_export_index and any(i.candidates for i in missing):
+            st.caption("The app found likely files, but a number at the end of the filename could mean "
+                       "different things.")
+            if st.button("My files end in _0 to _3 for the four variations, match them all"):
+                saved = current_config()
+                saved.sources.trust_export_index = True
+                save_config(saved, CONFIG_PATH)
+                state.recheck = True
+                st.rerun()
+        ids = [f.file_id for f in local_files]
+        label = {"": "Not chosen", SKIP: "Leave this link unchanged"}
+        result = {}
+        for n, item in enumerate(missing):
+            alt = next((o.alt for o in item.occurrences if o.alt), "")
+            title = plan.names.get(item.source_key) or alt or "Image without a name"
+            options = ["", *item.candidates, *(i for i in ids if i not in item.candidates), SKIP]
+            show, pick = st.columns([3, 2], vertical_alignment="bottom")
+            show.text(f"{title}\n{redact_url(item.source_key)}")
+            if show.button("Open image", key=f"look_{state.version}_{n}"):
+                webbrowser.open(item.source_key)
+            result[item.source_key] = pick.selectbox(
+                f"File for image {n + 1}", options, key=f"match_{state.version}_{n}",
+                index=option_index(options, chosen.get(item.source_key, "")) or 0,
+                format_func=lambda v, c=tuple(item.candidates): label.get(v, f"{v} (likely)" if v in c else v))
+    wanted = {k: v for k, v in result.items() if v}
+    return wanted, wanted != chosen
+
+
+# --- result -----------------------------------------------------------------------
+
+def result_screen() -> None:
+    cfg = current_config()
+    title, back = st.columns([6, 1.6], vertical_alignment="center")
+    title.title("Your updated book")
+    if back.button("New book", width="stretch"):
+        state.resume, state.plan, state.problem = None, None, None
+        state.matches, state.skip, state.overrides, state.picked = {}, set(), {}, {}
+        go("main")
+    if state.get("problem"):
+        st.error(state.problem)
+    runs = [r for r in Manifest(cfg.workspace).runs() if r["payload"].get("report")]
+    if not runs:
+        st.info("Nothing here yet.")
+        return
+    ids = [r["run_id"] for r in runs]
+    run_id = state.get("run_id") if state.get("run_id") in ids else ids[0]
+    run = next(r for r in runs if r["run_id"] == run_id)
+    report, folder = run["payload"]["report"], Path(run["payload"]["output_dir"])
+    counts = report["counts"]
+    waiting = any(r["status"] == "pending_deployment" for r in report["items"])
+    if report["status"] == "complete":
+        st.success(f"All {counts['links_replaced']} image links were updated and checked."
+                   if counts["links_replaced"] else "There was nothing to update.")
+    elif report["status"] in ("failed", "cancelled"):
+        st.error("The update stopped before the end. Press Continue to finish it.")
+    elif waiting:
+        st.warning(f"{plural(counts['sources_waiting'], 'image')} uploaded, but not visible on your site yet. Merge the "
+                   "branch on GitHub, wait until your site updates, then press Continue.")
+    else:
+        st.warning(f"{plural(counts['links_replaced'], 'link')} updated. {counts['links_left']} stayed unchanged.")
+    for text in report["errors"]:
+        st.error(text)
+
+    files = [(d, folder / d["output"]) for d in report["documents"] if (folder / d["output"]).is_file()]
+    for doc, path in files:
+        if doc["error"]:
+            st.error(f"{doc['name']}: {doc['error']}")
+        st.download_button(f"Download {doc['name']}", path.read_bytes(), doc["output"],
+                           type="primary" if doc["ready"] else "secondary", key=f"get_{run_id}_{doc['output']}")
+    if report["status"] != "complete" and st.button("Continue", type="primary"):
+        try:
+            documents, options = Migrator(cfg).load_run(run_id)
+        except MigratorError as exc:
+            st.error(str(exc))
+            return
+        state.resume = {"run_id": run_id, "documents": documents, "options": options}
+        state.overrides, state.matches, state.skip, state.plan = dict(options.overrides), {}, set(), None
+        state.problem = None
+        state.pop("naming_style", None)
+        go("main")
+    if report["compare_url"]:
+        st.link_button("Merge the new images on GitHub", report["compare_url"])
+    if any("live site was not checked" in n for r in report["items"] for n in r["notes"]):
+        st.caption("The links were checked in the repository, not on your live site.")
+
+    with st.expander("Details"):
+        st.dataframe([{
+            "Status": STATUS_TEXT.get(r["status"], r["status"]), "Name": r["filename"] or "",
+            "New link": ", ".join(dict.fromkeys(r["destination_urls"].values())), "Old link": r["source_url"],
+            "Note": "; ".join(filter(None, [r["error"], *r["notes"]]))} for r in report["items"]],
+            hide_index=True, width="stretch")
+        for label, value in (("Branch", report["branch"]), ("Image commit", report["asset_commit"]),
+                             ("Content commit", report["content_commit"])):
+            if value:
+                st.write(f"{label}: `{value}`")
+        if folder.is_dir():
+            st.download_button("Download everything, with the report (ZIP)", zip_outputs(folder),
+                               f"asset-migrator-{run_id}.zip")
+            for doc in report["documents"]:
+                draft = folder / "not-yet-verified" / (doc["candidate"] or "")
+                if doc["candidate"] and draft.is_file():
+                    st.download_button(f"Download unconfirmed draft of {doc['name']}", draft.read_bytes(),
+                                       f"unconfirmed-{doc['candidate']}", key=f"draft_{run_id}_{doc['candidate']}",
+                                       help="Some links in this draft may not work yet.")
+    if len(ids) > 1:
+        when = {r["run_id"]: f"{r['created'][:16].replace('T', ' ')} UTC, "
+                + ", ".join(d["name"] for d in r["payload"]["documents"]) for r in runs}
+        other = st.selectbox("Earlier books", ids, index=ids.index(run_id), format_func=when.get)
+        if other != run_id:
+            state.run_id = other
+            st.rerun()
+
+
+# --- settings by hand -----------------------------------------------------------
+
+def advanced_settings() -> None:
+    try:
+        cfg = current_config()
+    except ConfigError as exc:
+        st.error(f"{exc}\n\nFix or remove {CONFIG_PATH}.")
+        return
+    repo, urls, src = cfg.repository, cfg.urls, cfg.sources
+
+    st.markdown("**Image repository**")
+    kind = st.radio("Repository", ["Folder on this computer", "GitHub address"], index=1 if repo.remote else 0,
+                    horizontal=True)
+    if kind == "Folder on this computer":
+        repo.local_clone = st.text_input("Folder of your local clone", repo.local_clone or "",
+                                         placeholder=r"C:\Projects\my-site").strip().strip('"') or None
+        repo.remote = None
+    else:
+        repo.remote = st.text_input("Address", repo.remote or "", placeholder="https://github.com/me/my-site.git").strip() or None
+        repo.local_clone = None
+    left, right = st.columns(2)
+    repo.base_branch = left.text_input("Base branch", repo.base_branch or "", placeholder="main").strip() or None
+    repo.work_branch = right.text_input("Migration branch", repo.work_branch,
+                                        help="Every commit goes here. You merge it when you are ready.").strip()
+    repo.assets_dir = st.text_input("Folder for images", repo.assets_dir or "",
+                                    placeholder="assets/midjourney").strip().strip("/") or None
+    repo.push_enabled = st.checkbox("Allow pushing the migration branch", repo.push_enabled)
+    repo.commit_content = st.checkbox("Content files are in this repository, so commit the updated versions too",
+                                      repo.commit_content)
+
+    st.markdown("**New image links**")
+    modes = list(URL_MODES)
+    urls.mode = st.selectbox("Link type", modes, index=option_index(modes, urls.mode), format_func=URL_MODES.get,
+                             placeholder="Choose how your site links to images")
+    if urls.mode == "public_base":
+        urls.public_base = st.text_input("Public address", urls.public_base or "",
+                                         placeholder="https://assets.example.com/midjourney").strip() or None
+        roots = {"assets_dir": "The image folder", "repo_root": "The top of the repository"}
+        urls.public_base_maps_to = st.radio("What does this address point at?", list(roots), format_func=roots.get,
+                                            index=option_index(list(roots), urls.public_base_maps_to))
+        urls.allow_rewritten_bytes = st.checkbox("My host recompresses images, so accept files that are not identical",
+                                                 urls.allow_rewritten_bytes)
+    elif urls.mode == "relative":
+        bases = {"content_file": "The content file (../assets/x.png)", "site_root": "The site root (/assets/x.png)"}
+        urls.relative_to = st.radio("Relative to", list(bases), format_func=bases.get,
+                                    index=option_index(list(bases), urls.relative_to))
+        if urls.relative_to == "site_root":
+            urls.site_root_dir = st.text_input("Folder published as the site root", urls.site_root_dir,
+                                               help="Leave empty if it is the top of the repository.").strip().strip("/")
+    elif urls.mode == "raw_github":
+        urls.raw_repository = st.text_input("Public repository", urls.raw_repository or "",
+                                            placeholder="owner/name").strip() or None
+    if urls.mode in ("public_base", "raw_github"):
+        left, right = st.columns(2)
+        urls.verify_attempts = left.number_input("Times to check each link", 1, 20, urls.verify_attempts)
+        urls.verify_wait_seconds = float(right.number_input("Seconds between checks", 0, 300,
+                                                            int(urls.verify_wait_seconds)))
+    with_base = replace(cfg, repository=replace(repo), urls=replace(urls))
+    if not any(p.startswith("urls") for p in with_base.problems(need_naming=False)) and repo.assets_dir:
+        from asset_migrator.models import Document
+        from asset_migrator.url_resolver import UrlResolver
+
+        sample = UrlResolver(with_base, None).url_for(f"{repo.assets_dir}/example.png",
+                                                      Document("", "", b"", "content/home.md"))
+        st.markdown(f"Example link: `{sample}`")
+
+    st.markdown("**Where images come from**")
+    src.allowed_hosts = lines_field("Hosts to replace, one per line", src.allowed_hosts)
+    src.direct_download_hosts = lines_field(
+        "Hosts you may download from directly, one per line", src.direct_download_hosts,
+        "Leave empty to use only your own exported files. Refused downloads are reported, never worked around.")
+    src.trust_export_index = st.checkbox(
+        "Read a number at the end of an exported name (..._2.png) as variation 0_2", src.trust_export_index,
+        help="Check this against a few of your own exports before turning it on.")
+    cfg.scan.include_other_positions = st.checkbox(
+        "Also replace links in other positions, such as plain links and front matter", cfg.scan.include_other_positions)
+    cfg.scan.json_fields = lines_field("Only these JSON fields, one per line", cfg.scan.json_fields,
+                                       "Leave empty to check every text value.", hosts=False)
+
+    problems = cfg.problems(need_naming=False)
+    for text in problems:
+        st.write(f"- {text}")
+    left, right = st.columns([1, 3])
+    if left.button("Save settings", type="primary", disabled=bool(problems)):
+        save_config(cfg, CONFIG_PATH)
+        state.plan, state.notice = None, "Settings saved."
+        go("main")
+    if right.button("Test connection", disabled=bool(cfg.problems(need_naming=False)),
+                    help="Only reads from the repository."):
+        try:
+            with st.spinner("Connecting"):
+                facts = GitRepo(repo, cfg.workspace).check_connection()
+        except MigratorError as exc:
+            st.error(str(exc))
+        else:
+            if not facts["base_branch_found"]:
+                st.error(f"Connected, but there is no branch named {repo.base_branch}.")
+            else:
+                st.success(f"Connected. {facts['existing_assets']} file(s) already in {repo.assets_dir}. "
+                           "Permission to push is only tested by the first push.")
+    st.caption(f"Settings file: {CONFIG_PATH}. Git uses the sign-in already set up on this computer; "
+               "no password or token is stored here.")
+
+
+def lines_field(label: str, values: list[str], help_text: str | None = None, hosts: bool = True) -> list[str]:
+    text = st.text_area(label, "\n".join(values), help=help_text, height=80)
+    found = [line.strip() for line in text.splitlines() if line.strip()]
+    return [f.lower() for f in found] if hosts else found
+
+
+# --- frame ------------------------------------------------------------------------
+
+def main() -> None:
+    st.set_page_config(page_title="Asset Migrator", page_icon=":material/photo_library:")
+    collect_job()
+    for name, value in (("version", 0), ("matches", {}), ("skip", set()), ("overrides", {}), ("picked", {})):
+        state.setdefault(name, value)
+    try:
+        cfg = current_config()
+    except ConfigError as exc:
+        st.error(f"{exc}\n\nFix or delete {CONFIG_PATH}.")
+        return
+    if not find_git():
+        git_screen()
+    elif state.get("view") == "setup" or cfg.problems(need_naming=False):
+        setup_screen()
+    elif state.get("view") == "result":
+        result_screen()
+    else:
+        main_screen()
+
+
+main()

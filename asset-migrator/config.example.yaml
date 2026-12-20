@@ -1,0 +1,58 @@
+# Copy to config.yaml, or let the app's Settings screen write it for you.
+# Values set to null must be chosen by you. Never put tokens or passwords here:
+# Git uses your normal credential helper or SSH key.
+
+repository:
+  local_clone: null          # folder of an existing clone (preferred) ...
+  remote: null               # ... or an https/ssh address; set exactly one
+  remote_name: origin
+  base_branch: null          # for example main
+  branch_mode: dedicated     # commits always go to a separate branch
+  work_branch: asset-migrator/migration
+  assets_dir: null           # for example assets/midjourney
+  push_enabled: false        # true allows pushing the work branch
+  commit_content: false      # true also commits the updated content file
+
+urls:
+  mode: null                 # public_base, relative or raw_github
+  public_base: null          # for example https://assets.example.com/midjourney
+  public_base_maps_to: null  # assets_dir or repo_root: what public_base points at
+  relative_to: content_file  # content_file or site_root (relative mode)
+  site_root_dir: ''          # folder published as the site root, '' for the top
+  raw_repository: null       # owner/name of a public repository (raw_github mode)
+  raw_ref: commit            # commit (permanent links) or branch
+  verify_destination: true
+  verify_attempts: 3
+  verify_wait_seconds: 10.0
+  allow_rewritten_bytes: false  # true if your host recompresses images
+  redirect_hosts: []
+
+sources:
+  allowed_hosts:
+    - cdn.midjourney.com
+  direct_download_hosts: []  # hosts you are allowed to download from directly
+  trust_export_index: false  # true reads ..._<job id>_2.png as variation 0_2
+
+scan:
+  include_other_positions: false  # also plain links, front matter and CSS
+  json_fields: []            # limit to these keys or paths; empty means all
+
+naming:
+  strategy: null             # must be chosen; see README
+  prefix: null
+  template: null
+  start_index: 1
+  padding: 3
+  separator: '-'
+  lowercase: true
+  max_stem_length: 100
+  unicode: transliterate     # or keep
+  missing_fallback: document_sequence  # or content_hash, original, error
+  hash_length: 12
+  collision_policy: hash_suffix        # or next_number, manual
+  deduplicate_by_hash: true
+
+ai:
+  provider: none
+
+workspace: workspace
