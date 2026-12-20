@@ -82,7 +82,7 @@ def test_correcting_a_wrong_name(engine, repos):
 def test_missing_name_and_missing_file_are_reported(engine):
     made = plan(engine, names={MJ: "Castle Gate"}, local_files=[from_bytes(f"x_{MJ2.split('/')[3]}_0_2.png", image())])
     errors = {i.source_key: i.error for i in made.unresolved}
-    assert "castle-gate.png" in errors[MJ] and "no name" in errors[MJ2]
+    assert "castle-gate" in errors[MJ] and "no name" in errors[MJ2]
 
 
 def test_names_in_other_scripts(engine):

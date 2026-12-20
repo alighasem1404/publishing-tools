@@ -57,7 +57,7 @@ def parse_name_list(links_text: str, names_text: str) -> NameList:
     return out
 
 
-def _image_id(url: str) -> tuple[str, str] | None:
+def image_id(url: str) -> tuple[str, str] | None:
     """Midjourney job and variation: the same image in any size or format."""
     ref = parse_midjourney(urlsplit(url).path)
     return (ref.job_id, ref.variant) if ref and ref.variant else None
@@ -75,11 +75,11 @@ def match_names(keys: list[str], listed: NameList, hosts: list[str]) -> NameMatc
         key = source_key(link, hosts)
         if key:
             by_key.setdefault(key, name)
-            if image := _image_id(key):
+            if image := image_id(key):
                 by_id.setdefault(image, set()).add(name)
     names, unnamed = {}, []
     for key in keys:
-        same_image = by_id.get(_image_id(key) or ("", ""), set())
+        same_image = by_id.get(image_id(key) or ("", ""), set())
         if key in by_key:
             names[key] = by_key[key]
         elif len(same_image) == 1:

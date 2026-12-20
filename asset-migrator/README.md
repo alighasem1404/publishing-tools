@@ -21,14 +21,18 @@ Everything can also be set by hand, under "Set everything up by hand" in Setting
 ## Use it
 
 1. **Your book.** Drop the Markdown, JSON or HTML file.
-2. **Your images.** Drop the images or a ZIP, or paste a folder. Skip this if they are already in your GitHub folder.
+2. **Your images.** Drop the images or a ZIP, or paste a folder. Skip this if you have not saved them yet, or if they are already in your GitHub folder.
 3. **Image names.** Choose one:
    - **Alt text.** "Castle at night" becomes `castle-at-night.png`. Images without alt text are numbered.
    - **List of links and names.** Paste links in one box and names in the other. Line 1 goes with line 1, and so on.
 4. **Check my book.** If a link in the book is not in your list, a pop-up shows it with the names that are left. Open the image in your browser and pick its name. A link you leave without a name stays unchanged.
 5. **Update my book,** then download the new copy. Your original file is never changed.
 
-Midjourney blocks apps from downloading images, so save them from your browser. The app finds the file for each link in this order:
+**Images you have not saved yet.** Press **Open the first image**. The app opens it in your browser. Press Ctrl+S, then Enter. The app picks up the file from your Downloads folder, names it, and opens the next one by itself. You never type a filename. Files you saved stay known if you close the app.
+
+Midjourney's site refuses downloads made by the app itself, which is why your browser does the saving.
+
+**Images you already have.** The app finds the file for each link in this order:
 
 1. Name list only: a file you added with the same name as in the list.
 2. The full Midjourney ID and variation in the filename, such as `..._<job id>_0_1.png`.

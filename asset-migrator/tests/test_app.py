@@ -133,3 +133,26 @@ def test_uncertain_file_is_chosen_by_hand(ready, tmp_path):
     at = press(at.run(), "Apply changes")
     at = press(at, "Update my book")
     assert updated_book(tmp_path) == "![Gate](/assets/img/gate.png)"
+
+
+def test_app_opens_images_and_picks_up_saved_files(ready, tmp_path, monkeypatch):
+    opened = []
+    monkeypatch.setattr("webbrowser.open", opened.append)
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    at = ready(f"![Castle gate]({MJ})\n![Old tower]({MJ2})")
+    at.radio(key="naming_style").set_value("alt_text")
+    at = press(at.run(), "Check my book")
+    at.text_input(key="save_folder").set_value(str(downloads))
+    at = press(at.run(), "Open the first image")
+    assert opened == [MJ]
+    for n, url in enumerate((MJ, MJ2)):
+        name = url.rsplit("/", 1)[1].rsplit(".", 1)[0]
+        (downloads / f"{name} ({n + 5}).png").write_bytes(image(("green", "pink")[n]))
+        for _ in range(3):
+            at.run()
+    assert opened == [MJ, MJ2]
+    at = settle(at)
+    press(at, "Update my book")
+    assert updated_book(tmp_path) == ("![Castle gate](/assets/img/castle-gate.png)\n"
+                                      "![Old tower](/assets/img/old-tower.png)")

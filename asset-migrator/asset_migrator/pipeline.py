@@ -736,8 +736,8 @@ class _NamedImages:
 
     def hint(self, key: str) -> str:
         if stem := self.wanted.get(key):
-            return f"No image yet. Save it as {stem}.png (or .jpg, .webp) in your images folder."
-        return "No image yet. Add it as a local file."
+            return f"No image yet. It will be named {stem}."
+        return "No image yet."
 
 
 def _digest(data: bytes) -> str:

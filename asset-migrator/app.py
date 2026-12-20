@@ -18,6 +18,7 @@ from pathlib import Path
 import streamlit as st
 from PIL import Image
 
+from asset_migrator.collector import Collector, Store, downloads_folder
 from asset_migrator.config import Config, ConfigError, config_from_dict, load_config, save_config
 from asset_migrator.connect import NeedRepository, connect
 from asset_migrator.git_sync import GitRepo, find_git
@@ -258,15 +259,20 @@ def main_screen() -> None:
                     names_dialog(match.unnamed, match.left_over)
                     return
                 names = match.names | picked
-        options = PlanOptions(naming, local_files, dict(state.setdefault("matches", {})),
-                              set(state.setdefault("skip", set())), dict(state.setdefault("overrides", {})),
-                              names=names)
+        saved, store = {}, Store(cfg.workspace)
+        for k in {o.source_key for o in Migrator(cfg).scan(documents).occurrences}:
+            if k not in state.matches and k not in state.skip and (file := store.get(k)):
+                saved[k] = file
+        options = PlanOptions(naming, [*local_files, *saved.values()],
+                              state.matches | {k: f.file_id for k, f in saved.items()},
+                              set(state.skip), dict(state.overrides), names=names)
         docs = copy.deepcopy(documents)
         state.problem = None
         start_job("plan", cfg, lambda engine: engine.plan(docs, options), key=key)
         st.rerun()
 
     if st.button("Check my book", type="primary" if not state.get("plan") else "secondary", disabled=not ready):
+        state.collector = None
         state.unnamed_ok = False  # ask again about links that were left without a name
         check()
     elif state.pop("recheck", False):
@@ -298,7 +304,7 @@ def images_input(cfg: Config) -> list:
                                type=["png", "jpg", "jpeg", "webp", "gif", "zip"], key="image_files")
     folder = st.text_input("Or paste a folder on this computer", key="image_path",
                            placeholder=r"C:\Users\you\Pictures\book-images").strip().strip('"')
-    st.caption("Skip this step if the images are already in your GitHub folder.")
+    st.caption("No files yet? Skip this. The app opens each image for you in step 4.")
     files: list = []
     try:
         for upload in uploads:
@@ -421,6 +427,9 @@ def review(plan: Plan, cfg: Config, naming, local_files: list) -> None:
         if typed != before["Name"] and item.image and not (item.group and not plan.assets[item.group].is_new):
             changes[item.source_key] = typed
 
+    collect_images(plan, cfg)
+    if state.get("collector"):
+        return
     choices, pending = file_choices(plan, cfg, local_files)
     if changes or pending:
         if st.button("Apply changes", type="primary"):
@@ -450,6 +459,63 @@ def review(plan: Plan, cfg: Config, naming, local_files: list) -> None:
         st.rerun()
 
 
+def collect_images(plan: Plan, cfg: Config) -> None:
+    """Open the missing images one after another and pick up each saved file."""
+    if state.get("collector"):
+        collector_panel()
+        return
+    by_list = plan.naming["strategy"] == "name_list"
+    missing = [i.source_key for i in plan.items if not i.image and i.source_key not in state.skip
+               and (not by_list or i.source_key in plan.names)]
+    if missing:
+        with st.container(border=True):
+            st.markdown(f"**{plural(len(missing), 'image')} to save**")
+            st.write("The app opens each image in your browser. Press **Ctrl+S**, then **Enter**. "
+                     "The app picks up the file, names it and opens the next one by itself.")
+            folder = st.text_input("Folder your browser saves to", str(downloads_folder()), key="save_folder")
+            if st.button("Open the first image", type="primary"):
+                try:
+                    state.collector = Collector(missing, Path(folder.strip().strip('"')).expanduser(),
+                                                Store(cfg.workspace), cfg.limits, cfg.sources.allowed_hosts)
+                except MigratorError as exc:
+                    st.error(str(exc))
+                else:
+                    webbrowser.open(state.collector.current)
+                    st.rerun()
+    saved = [i.source_key for i in plan.items if i.image and (i.local_name or "") and Store(cfg.workspace).get(
+        i.source_key)]
+    if saved and st.button("Wrong image? Save them again"):
+        for key in saved:
+            Store(cfg.workspace).remove(key)
+        state.recheck = True
+        st.rerun()
+
+
+@st.fragment(run_every=1)
+def collector_panel() -> None:
+    job: Collector = state.collector
+    if job.poll() and job.current:
+        webbrowser.open(job.current)
+    if not job.current:
+        state.collector, state.recheck = None, True
+        st.rerun()
+    with st.container(border=True):
+        st.progress(1 - len(job.waiting) / job.total,
+                    text=f"{job.saved} of {job.total} saved. Press Ctrl+S, then Enter in your browser.")
+        st.text(redact_url(job.current))
+        again, skip, stop = st.columns(3)
+        if again.button("Open it again", width="stretch"):
+            webbrowser.open(job.current)
+        if skip.button("Skip this one", width="stretch"):
+            job.skip()
+            if job.current:
+                webbrowser.open(job.current)
+            st.rerun()
+        if stop.button("Stop here", width="stretch"):
+            state.collector, state.recheck = None, True
+            st.rerun()
+
+
 def file_choices(plan: Plan, cfg: Config, local_files: list) -> tuple[dict, bool]:
     """Pick a file for images that could not be matched safely."""
     chosen = dict(state.matches) | {k: SKIP for k in state.skip}
@@ -459,8 +525,6 @@ def file_choices(plan: Plan, cfg: Config, local_files: list) -> tuple[dict, bool
     if not missing:
         return chosen, False
     if not local_files:
-        st.info("Some images have no file. Save them from your browser with the names shown in the table, "
-                "add them in step 2, then check the book again.")
         return chosen, False
     with st.expander(f"Choose files for {plural(len(missing), 'image')}", expanded=True):
         if not cfg.sources.trust_export_index and any(i.candidates for i in missing):
