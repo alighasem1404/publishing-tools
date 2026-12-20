@@ -57,21 +57,25 @@ def open_window(port: int, data: Path) -> None:
     close_splash()
     browser = app_browser()
     if browser:
-        # A separate profile keeps this process alive exactly as long as the window.
+        # A separate profile makes the browser process last as long as the window.
+        started = time.monotonic()
         subprocess.run([browser, f"--app={url}", f"--user-data-dir={data / 'window'}", "--no-first-run",
                         "--no-default-browser-check", "--window-size=980,900"], check=False)
+        # When the app is already open, this browser hands its window to the one
+        # that is running and ends at once, so ask who is still connected.
+        wait_until_unused(60 if time.monotonic() - started < 10 else 5)
     else:
         webbrowser.open(url)
         wait_until_unused()
     os._exit(0)
 
 
-def wait_until_unused() -> None:
-    """Without an app window, stop a minute after the last tab has closed."""
+def wait_until_unused(seconds: int = 60) -> None:
+    """Return once no page has been connected for this long."""
     from streamlit import runtime
 
     idle = 0
-    while idle < 60:
+    while idle < seconds:
         time.sleep(1)
         idle = 0 if runtime.exists() and runtime.get_instance()._session_mgr.num_active_sessions() else idle + 1
 
