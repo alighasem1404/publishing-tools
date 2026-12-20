@@ -19,14 +19,15 @@ import streamlit as st
 from PIL import Image
 
 from asset_migrator.collector import Collector, Store, downloads_folder
-from asset_migrator.config import Config, ConfigError, config_from_dict, load_config, save_config
-from asset_migrator.connect import NeedRepository, connect
+from asset_migrator.config import Config, ConfigError, load_config, save_config
 from asset_migrator.git_sync import GitRepo, find_git
 from asset_migrator.manifest import Manifest
 from asset_migrator.models import Cancelled, Document, MigratorError, Plan
+from asset_migrator.naming import tidy_name
 from asset_migrator.namelist import match_names, parse_name_list
 from asset_migrator.pipeline import Migrator, PlanOptions, make_documents
 from asset_migrator.providers.local_files import from_bytes, load_path, load_zip
+from asset_migrator.preset import REPOSITORY, is_preset, preset_config
 from asset_migrator.reporter import item_rows, redact_url, zip_outputs
 from asset_migrator.url_resolver import UrlResolver
 
@@ -116,9 +117,7 @@ def collect_job() -> None:
 def current_config() -> Config:
     if CONFIG_PATH.exists():
         return load_config(CONFIG_PATH)
-    cfg = config_from_dict({})
-    cfg.workspace = str(CONFIG_PATH.resolve().parent / "workspace")
-    return cfg
+    return preset_config(str(CONFIG_PATH.resolve().parent / "workspace"))
 
 
 def go(view: str) -> None:
@@ -171,38 +170,37 @@ def git_screen() -> None:
 
 
 def setup_screen() -> None:
+    """Sign in to GitHub. The repository itself is built in (preset.py)."""
     cfg = current_config()
-    st.title("Connect your GitHub images")
-    st.write("Paste the link of one image on your GitHub that already works. The app finds the repository, "
-             "the folder and the link style from it.")
-    link = st.text_input("Link of a working image", key="setup_link",
-                         placeholder="https://raw.githubusercontent.com/you/your-images/main/images/cover.png")
-    repository = ""
-    if state.get("ask_repository"):
-        repository = st.text_input("GitHub repository", key="setup_repo", placeholder="you/your-images")
-    st.caption("New images go to a separate branch, so your main branch is never changed. "
-               "GitHub may open a sign-in window the first time.")
-    left, right = st.columns([1, 3])
-    if left.button("Connect", type="primary", disabled=not link.strip()):
+    first = not CONFIG_PATH.exists()
+    custom = not is_preset(cfg)
+    st.title("Sign in to GitHub" if first else "Settings")
+    if not custom:
+        st.write(f"Your images go to **{REPOSITORY}**. Sign in with a GitHub account that can add files there.")
+    if st.button("Sign in" if first else "Sign in again", type="primary"):
+        state.setup_error = None
         try:
-            with st.spinner("Connecting. The first time can take a minute."):
-                done = connect(cfg, link, repository)
-        except NeedRepository as exc:
-            state.ask_repository, state.setup_error = True, str(exc)
-            st.rerun()
+            with st.spinner("Connecting. GitHub may open a sign-in window. The first time can take a minute."):
+                git = GitRepo(cfg.repository, cfg.workspace)
+                git.prepare()
+                git.refresh()
+                if not git.may_push():
+                    raise MigratorError("GitHub did not accept this sign-in, or the account may not add files to "
+                                        "this repository. Ask the owner for access, then try again.")
         except MigratorError as exc:
             state.setup_error = str(exc)
         else:
-            save_config(done, CONFIG_PATH)
-            state.setup_error, state.ask_repository, state.plan = None, False, None
-            state.notice = f"Connected. Images will go to the {done.repository.assets_dir} folder."
+            if first:
+                save_config(cfg, CONFIG_PATH)
+            state.notice, state.folders = "You are signed in.", None
             go("main")
-    if not cfg.problems(need_naming=False) and right.button("Cancel"):
+    if not first and st.button("Back"):
         go("main")
     if state.get("setup_error"):
         st.warning(state.setup_error)
-    with st.expander("Set everything up by hand"):
-        advanced_settings()
+    if custom:
+        with st.expander("Set everything up by hand"):
+            advanced_settings()
 
 
 # --- main screen --------------------------------------------------------------
@@ -229,13 +227,14 @@ def main_screen() -> None:
         documents = resume["documents"]
     else:
         documents = book_input(cfg)
+    cfg.repository.assets_dir = project_input(cfg, resume)
     local_files = images_input(cfg)
     naming, listed = naming_input(cfg, resume)
 
     if state.get("job"):  # the inputs stay above, so they keep their files
         job_panel()
         return
-    ready = bool(documents) and naming.strategy is not None and (listed is None or not listed.problem)
+    ready = bool(documents) and bool(cfg.repository.assets_dir) and naming.strategy is not None and (listed is None or not listed.problem)
     list_key = repr(listed)
     if state.get("list_key") != list_key:
         state.list_key, state.picked, state.unnamed_ok = list_key, {}, False
@@ -298,13 +297,52 @@ def book_input(cfg: Config) -> list[Document]:
     return make_documents(rows)
 
 
+NEW_PROJECT = "\0new"
+
+
+def project_input(cfg: Config, resume: dict | None) -> str | None:
+    """Folder of this book's project in the image repository."""
+    st.subheader("2. Project")
+    if resume and resume["project"]:
+        st.write(resume["project"])
+        return resume["project"]
+    if state.get("folders") is None:
+        repo = GitRepo(cfg.repository, cfg.workspace)
+        try:
+            with st.spinner("Getting your projects from GitHub"):
+                repo.prepare()
+                if repo.managed:
+                    repo.refresh()
+                state.folders = repo.image_folders()
+        except MigratorError as exc:
+            st.error(f"Your projects could not be loaded. Check your internet connection.\n\n{exc}")
+            st.button("Try again")
+            return None
+    options = [*state.folders, NEW_PROJECT]
+    chosen = st.selectbox("Which project is this book for?", options, key="project",
+                          index=option_index(options, cfg.repository.assets_dir), placeholder="Choose a project",
+                          format_func=lambda v: "New project" if v == NEW_PROJECT else v)
+    if chosen != NEW_PROJECT:
+        return chosen
+    typed = st.text_input("Name of the new project", key="new_project")
+    name = tidy_name(typed, cfg.naming)
+    if not name:
+        return None
+    existing = next((f for f in state.folders if f.casefold() == name.casefold()), None)
+    if existing:
+        st.caption(f"{existing} already exists, so its folder is used.")
+    elif name != typed.strip():
+        st.caption(f"The folder will be called {name}.")
+    return existing or name
+
+
 def images_input(cfg: Config) -> list:
-    st.subheader("2. Your images")
+    st.subheader("3. Your images")
     uploads = st.file_uploader("Drop the images, or one ZIP file", accept_multiple_files=True,
                                type=["png", "jpg", "jpeg", "webp", "gif", "zip"], key="image_files")
     folder = st.text_input("Or paste a folder on this computer", key="image_path",
                            placeholder=r"C:\Users\you\Pictures\book-images").strip().strip('"')
-    st.caption("No files yet? Skip this. The app opens each image for you in step 4.")
+    st.caption("No files yet? Skip this. The app opens each image for you in step 5.")
     files: list = []
     try:
         for upload in uploads:
@@ -330,14 +368,15 @@ def images_input(cfg: Config) -> list:
 
 def naming_input(cfg: Config, resume: dict | None):
     """The two naming choices. Nothing is chosen until the user has picked once."""
-    st.subheader("3. Image names")
+    st.subheader("4. Image names")
     saved = resume["options"].naming if resume else cfg.naming
     keys = list(NAMING)
     strategy = st.radio("How should the images be named?", keys, format_func=NAMING.get, key="naming_style",
                         index=option_index(keys, saved.strategy), label_visibility="collapsed")
     naming = replace(saved, strategy=strategy)
     if strategy == "alt_text":
-        st.caption("Example: alt text \"Castle at night\" becomes castle-at-night.png. "
+        example = "Castle at night.png" if naming.keep_names else "castle-at-night.png"
+        st.caption(f"Example: alt text \"Castle at night\" becomes {example}. "
                    "Images without alt text are numbered.")
     if strategy != "name_list":
         return naming, None
@@ -398,7 +437,7 @@ def names_dialog(unnamed: list[str], left_over: list[str]) -> None:
 # --- review and start -----------------------------------------------------------
 
 def review(plan: Plan, cfg: Config, naming, local_files: list) -> None:
-    st.subheader("4. Check and start")
+    st.subheader("5. Check and start")
     names = {d.doc_id: d.name for d in plan.documents}
     for doc_id, why in plan.scan.errors.items():
         st.error(f"{names[doc_id]}: {why}")
@@ -444,7 +483,9 @@ def review(plan: Plan, cfg: Config, naming, local_files: list) -> None:
         return
     push = cfg.repository.push_enabled
     branch = cfg.repository.work_branch
-    what = f"uploads {plural(new, 'new image')} to the {branch} branch" if push else (
+    direct = cfg.repository.branch_mode == "direct"
+    what = f"adds {plural(new, 'new image')} to {cfg.repository.assets_dir} on GitHub" if direct else (
+        f"uploads {plural(new, 'new image')} to the {branch} branch") if push else (
         f"saves {plural(new, 'new image')} on the {branch} branch on this computer, without uploading")
     st.caption((f"This {what} and makes an updated copy of your book. " if new else
                 "This makes an updated copy of your book. ") + "Your original file is not changed."
@@ -564,6 +605,7 @@ def result_screen() -> None:
     if back.button("New book", width="stretch"):
         state.resume, state.plan, state.problem = None, None, None
         state.matches, state.skip, state.overrides, state.picked = {}, set(), {}, {}
+        state.folders = None  # look for projects added since
         go("main")
     if state.get("problem"):
         st.error(state.problem)
@@ -583,8 +625,9 @@ def result_screen() -> None:
     elif report["status"] in ("failed", "cancelled"):
         st.error("The update stopped before the end. Press Continue to finish it.")
     elif waiting:
-        st.warning(f"{plural(counts['sources_waiting'], 'image')} uploaded, but not visible on your site yet. Merge the "
-                   "branch on GitHub, wait until your site updates, then press Continue.")
+        st.warning(f"{plural(counts['sources_waiting'], 'image')} uploaded, but not visible yet. "
+                   + ("Merge the branch on GitHub, wait until your site updates, then press Continue."
+                      if report["compare_url"] else "Wait a minute, then press Continue."))
     else:
         st.warning(f"{plural(counts['links_replaced'], 'link')} updated. {counts['links_left']} stayed unchanged.")
     for text in report["errors"]:
@@ -602,7 +645,8 @@ def result_screen() -> None:
         except MigratorError as exc:
             st.error(str(exc))
             return
-        state.resume = {"run_id": run_id, "documents": documents, "options": options}
+        state.resume = {"run_id": run_id, "documents": documents, "options": options,
+                        "project": run["payload"].get("assets_dir")}
         state.overrides, state.matches, state.skip, state.plan = dict(options.overrides), {}, set(), None
         state.problem = None
         state.pop("naming_style", None)
@@ -764,7 +808,7 @@ def main() -> None:
         return
     if not find_git():
         git_screen()
-    elif state.get("view") == "setup" or cfg.problems(need_naming=False):
+    elif state.get("view") == "setup" or not CONFIG_PATH.exists():
         setup_screen()
     elif state.get("view") == "result":
         result_screen()

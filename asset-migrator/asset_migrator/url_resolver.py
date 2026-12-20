@@ -40,6 +40,9 @@ class UrlResolver:
         if urls.mode == "raw_github":
             ref = commit if urls.raw_ref == "commit" else repo.work_branch
             return f"https://raw.githubusercontent.com/{urls.raw_repository}/{_quote(ref)}/{_quote(asset_path)}"
+        if urls.mode == "github_blob":
+            return (f"https://github.com/{urls.raw_repository}/blob/{_quote(repo.work_branch)}/"
+                    f"{_quote(asset_path)}?raw=true")
         if urls.relative_to == "site_root":
             root = urls.site_root_dir
             return "/" + _quote(asset_path.removeprefix(f"{root}/") if root else asset_path)

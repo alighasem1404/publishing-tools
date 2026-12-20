@@ -1,17 +1,18 @@
-"""Name lists, matching by name, and setup from one link."""
+"""Name lists, matching by name, and the built-in repository."""
 
 from pathlib import Path
 
 import pytest
 
 from asset_migrator.config import Config, NamingConfig
-from asset_migrator.connect import NeedRepository, connect, read_link, repository_address
-from asset_migrator.git_sync import GitRepo
+from asset_migrator.git_sync import GitError, GitRepo
 from asset_migrator.models import MigratorError
 from asset_migrator.namelist import match_names, parse_name_list
-from asset_migrator.pipeline import PlanOptions, make_documents
+from asset_migrator.naming import tidy_name, validate_manual_name
+from asset_migrator.pipeline import Migrator, PlanOptions, make_documents
+from asset_migrator.preset import is_preset, preset_config
 from asset_migrator.providers.local_files import from_bytes
-from conftest import JOB, MJ, MJ2, git, image
+from conftest import JOB, MJ, MJ2, git, image, served
 
 HOSTS = ["cdn.midjourney.com"]
 LIST = NamingConfig(strategy="name_list")
@@ -98,42 +99,87 @@ def test_alt_text_matches_files_by_name(engine):
     assert [a.filename for a in made.assets.values()] == ["castle-gate.png"]
 
 
-# --- setup from a link ---
+# --- the built-in repository ---
 
-def test_reading_links():
-    raw = read_link("https://raw.githubusercontent.com/me/site/refs/heads/main/img/My%20Pic.png")
-    assert (raw.repository, raw.rest, raw.style) == ("me/site", "main/img/My Pic.png", "raw")
-    assert read_link("https://github.com/me/site/blob/main/a/x.png?raw=true").repository == "me/site"
-    assert read_link("https://me.github.io/site/img/x.png").repository == "me/site"
-    assert read_link("https://example.com/img/x.png").repository is None
-    for bad in ("x", "http://a.com/x.png", "https://raw.githubusercontent.com/me/s/main/x.png?token=ABC"):
-        with pytest.raises(MigratorError):
-            read_link(bad)
-    assert repository_address("me/site") == "https://github.com/me/site.git"
-    assert repository_address("https://github.com/me/site/tree/main/x") == "https://github.com/me/site.git"
+def test_names_are_kept_as_written():
+    keep = NamingConfig(strategy="name_list", keep_names=True)
+    assert tidy_name("Amriel & Tarnak: Item.webp", keep) == "Amriel & Tarnak Item"
+    assert tidy_name(" a/b\\c?  ", keep) == "a b c" and tidy_name("con", keep) == "con image"
+    assert validate_manual_name("Castle Gate.png", "png", keep) == "Castle Gate.png"
+    with pytest.raises(MigratorError):
+        validate_manual_name("a/b", "png", keep)
 
 
-def test_connect_fills_in_everything(repos, tmp_path):
-    cfg = Config(workspace=str(tmp_path / "ws"))
-    with pytest.raises(NeedRepository):
-        connect(cfg, "https://example.com/img/existing.png")
-    before = git(repos[0], "for-each-ref")
-    out = connect(cfg, "https://example.com/img/existing.png", repos[0].as_uri())
-    assert out.repository.assets_dir == "assets/img" and out.repository.base_branch == "main"
-    assert out.urls.public_base == "https://example.com/img" and out.repository.push_enabled
-    assert out.repository.work_branch != cfg.repository.work_branch
-    assert git(repos[0], "for-each-ref") == before
-    with pytest.raises(MigratorError, match="not found"):
-        connect(cfg, "https://example.com/img/nothing.png", repos[0].as_uri())
-    with pytest.raises(MigratorError, match="could not be opened"):
-        connect(cfg, "https://example.com/x.png", (tmp_path / "no.git").as_uri())
+@pytest.fixture
+def direct(repos, tmp_path, web):
+    """The preset, pointed at a practice repository."""
+    cfg = preset_config(str(tmp_path / "ws"))
+    cfg.repository.remote = repos[0].as_uri()
+    cfg.repository.assets_dir = "Angels & Demons"
+    cfg.urls.verify_wait_seconds = 0
+    cfg.naming.strategy = "name_list"
+    return cfg, lambda: Migrator(cfg, fetcher=web.fetcher(cfg.limits))
 
 
-def test_connect_raw_link(repos, tmp_path, monkeypatch):
-    monkeypatch.setattr("asset_migrator.connect.repository_address", lambda text: repos[0].as_uri())
-    out = connect(Config(workspace=str(tmp_path / "ws")),
-                  "https://raw.githubusercontent.com/me/site/main/assets/img/existing.png")
-    assert (out.urls.mode, out.urls.raw_repository, out.repository.assets_dir) == ("raw_github", "me/site", "assets/img")
+LINK = "https://github.com/fabfictionrpg/paging/blob/main/Angels%20%26%20Demons/Castle%20Gate.png?raw=true"
+
+
+def test_preset_adds_to_main_with_the_owners_link(direct, repos, web):
+    cfg, make = direct
+    web.pages[LINK] = served(image())
+    docs = make_documents([("home.md", f"![]({MJ})".encode(), None)])
+    made = make().plan(docs, PlanOptions(names={MJ: "Castle Gate"}, local_files=[from_bytes("castle gate.png", image())]))
+    # somebody else uploads between the check and the start
+    (repos[1] / "other.txt").write_text("x")
+    git(repos[1], "add", "."), git(repos[1], "commit", "-m", "other"), git(repos[1], "push", "origin", "main")
+    result = make().execute(made)
+    assert result.status == "complete", result.errors
+    assert Path(result.documents[0].output_path).read_text() == f"![]({LINK})"
+    names = git(repos[0], "ls-tree", "-r", "--name-only", "main").splitlines()
+    assert {"Angels & Demons/Castle Gate.png", "assets/img/existing.png", "other.txt"} <= set(names)
+    assert git(repos[0], "for-each-ref", "--format=%(refname)") == "refs/heads/main"
+
+
+def test_upload_race_is_retried_and_never_replaces(direct, repos, web, monkeypatch):
+    cfg, make = direct
+    web.pages[LINK] = served(image())
+    docs = make_documents([("home.md", f"![]({MJ})".encode(), None)])
+    options = PlanOptions(names={MJ: "Castle Gate"}, local_files=[from_bytes("castle gate.png", image())])
+    made, push, raced = make().plan(docs, options), GitRepo.push, []
+
+    def racing(self, commit):
+        if not raced:
+            raced.append(1)
+            (repos[1] / "late.txt").write_text("x")
+            git(repos[1], "add", "."), git(repos[1], "commit", "-m", "late"), git(repos[1], "push", "origin", "main")
+        push(self, commit)
+
+    monkeypatch.setattr(GitRepo, "push", racing)
+    assert make().execute(made).status == "complete"
+    assert "late.txt" in git(repos[0], "ls-tree", "-r", "--name-only", "main")
+
+
+def test_refused_upload_changes_nothing(direct, repos, monkeypatch):
+    cfg, make = direct
+    docs = make_documents([("home.md", f"![]({MJ})".encode(), None)])
+    options = PlanOptions(names={MJ: "Castle Gate"}, local_files=[from_bytes("castle gate.png", image())])
+    before = git(repos[0], "rev-parse", "main")
+
+    def refuse(self, commit):
+        raise GitError("no access")
+
+    monkeypatch.setattr(GitRepo, "push", refuse)
+    result = make().execute(make().plan(docs, options))
+    assert result.errors and git(repos[0], "rev-parse", "main") == before
+    assert Path(result.documents[0].output_path).read_text() == f"![]({MJ})"
+
+
+def test_preset_is_valid_and_lists_projects(direct):
+    cfg, _ = direct
+    assert not cfg.problems() and is_preset(preset_config("x"))
+    repo = GitRepo(cfg.repository, cfg.workspace)
+    repo.prepare()
+    assert repo.image_folders() == ["assets/img"]
 
 
 def test_commit_works_without_a_git_identity(cfg, monkeypatch, tmp_path):

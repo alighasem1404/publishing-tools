@@ -62,16 +62,20 @@ def updated_book(tmp_path) -> str:
     return next((tmp_path / "workspace/output").glob("*/home.md")).read_text()
 
 
-def test_first_start_needs_only_one_link(app, repos, tmp_path):
+def test_first_start_only_asks_to_sign_in(app, repos, tmp_path):
+    git(tmp_path, "config", "--global", f"url.{repos[0].as_uri()}.insteadOf",
+        "https://github.com/fabfictionrpg/paging.git")
     at = app()
-    assert at.title[0].value == "Connect your GitHub images" and not at.exception
-    at.text_input(key="setup_link").set_value("https://example.com/img/existing.png")
-    at = press(at.run(), "Connect")
-    at.text_input(key="setup_repo").set_value(repos[0].as_uri())
-    at = press(at.run(), "Connect")
+    assert at.title[0].value == "Sign in to GitHub" and not at.text_input
+    at = press(at, "Sign in")
     assert at.title[0].value == "Asset Migrator" and at.success
-    assert load_config(tmp_path / "config.yaml").repository.assets_dir == "assets/img"
+    project = at.selectbox(key="project")
+    assert project.value is None and project.options == ["assets/img", "New project"]
     assert at.radio(key="naming_style").value is None  # the user has to choose
+    project.select_index(1)
+    at.run()
+    at.text_input(key="new_project").set_value("ASSETS/img")
+    assert not at.run().exception
     assert next(b for b in at.button if b.label == "Check my book").disabled
 
 

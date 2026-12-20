@@ -59,7 +59,7 @@ def test_example_config_loads():
     ("repository", "assets_dir", "../x", "inside"), ("repository", "assets_dir", "a/.git/b", "inside"),
     ("repository", "assets_dir", "C:/x", "relative"), ("repository", "work_branch", "main", "separate"),
     ("repository", "work_branch", "--force", "valid branch"),
-    ("repository", "branch_mode", "direct", "dedicated"),
+    ("repository", "branch_mode", "direct", "same name"), ("repository", "branch_mode", "x", "dedicated"),
     ("sources", "allowed_hosts", ["https://x.com/"], "host name"),
     ("sources", "direct_download_hosts", ["other.com"], "allowed host")])
 def test_unsafe_settings(cfg, section, key, value, word):

@@ -31,7 +31,7 @@ class RepositoryConfig:
     remote: str | None = None
     remote_name: str = "origin"
     base_branch: str | None = None
-    branch_mode: str = "dedicated"
+    branch_mode: str = "dedicated"  # dedicated | direct (add images straight to base_branch)
     work_branch: str = "asset-migrator/migration"
     assets_dir: str | None = None
     push_enabled: bool = False
@@ -40,7 +40,7 @@ class RepositoryConfig:
 
 @dataclass
 class UrlConfig:
-    mode: str | None = None  # public_base | relative | raw_github
+    mode: str | None = None  # public_base | relative | raw_github | github_blob
     public_base: str | None = None
     public_base_maps_to: str | None = None  # assets_dir | repo_root
     relative_to: str = "content_file"  # content_file | site_root
@@ -77,6 +77,7 @@ class NamingConfig:
     separator: str = "-"
     lowercase: bool = True
     max_stem_length: int = 100
+    keep_names: bool = False  # names the user gave keep their capitals and spaces
     unicode: str = "transliterate"  # transliterate | keep
     missing_fallback: str = "document_sequence"
     hash_length: int = 12
@@ -213,14 +214,19 @@ def _repository_problems(repo: RepositoryConfig) -> list[str]:
         out.append(f"repository.remote {why}.")
     if not repo.base_branch:
         out.append("repository.base_branch: choose the base branch.")
-    if repo.branch_mode != "dedicated":
-        out.append("repository.branch_mode: only 'dedicated' is supported.")
+    direct = repo.branch_mode == "direct"
+    if repo.branch_mode not in ("dedicated", "direct"):
+        out.append("repository.branch_mode: use dedicated or direct.")
+    if direct and (repo.work_branch != repo.base_branch or not repo.remote or not repo.push_enabled
+                   or repo.commit_content):
+        out.append("repository.branch_mode: direct needs a remote address, push_enabled, the same name "
+                   "for both branches, and commit_content off.")
     for label, branch in (("base_branch", repo.base_branch), ("work_branch", repo.work_branch)):
         if branch and not branch_ok(branch):
             out.append(f"repository.{label}: {branch!r} is not a valid branch name.")
     if not repo.work_branch:
         out.append("repository.work_branch: choose a migration branch name.")
-    elif repo.work_branch == repo.base_branch or repo.work_branch.lower() in PROTECTED_BRANCHES:
+    elif not direct and (repo.work_branch == repo.base_branch or repo.work_branch.lower() in PROTECTED_BRANCHES):
         out.append("repository.work_branch: must be a separate branch, not the base or a "
                    "production branch.")
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", repo.remote_name or ""):
@@ -234,8 +240,8 @@ def _repository_problems(repo: RepositoryConfig) -> list[str]:
 
 def _url_problems(cfg: Config) -> list[str]:
     urls, out = cfg.urls, []
-    if urls.mode not in ("public_base", "relative", "raw_github"):
-        return ["urls.mode: choose public_base, relative or raw_github."]
+    if urls.mode not in ("public_base", "relative", "raw_github", "github_blob"):
+        return ["urls.mode: choose public_base, relative, raw_github or github_blob."]
     if urls.mode == "public_base":
         base = urls.public_base or ""
         try:
@@ -264,7 +270,7 @@ def _url_problems(cfg: Config) -> list[str]:
                 out.append(f"urls.site_root_dir {why}.")
             elif cfg.repository.assets_dir and not f"{cfg.repository.assets_dir}/".startswith(f"{root}/"):
                 out.append("urls.site_root_dir: the assets folder must be inside the site root.")
-    if urls.mode == "raw_github":
+    if urls.mode in ("raw_github", "github_blob"):
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", urls.raw_repository or ""):
             out.append("urls.raw_repository: use owner/name.")
         if urls.raw_ref not in ("commit", "branch"):

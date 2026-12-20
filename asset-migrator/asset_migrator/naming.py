@@ -95,8 +95,18 @@ def slugify(value: str, cfg: NamingConfig) -> str:
 
 
 def name_stem(value: str, cfg: NamingConfig) -> str:
-    """Slug of a real name. Scripts with no ASCII form keep their own letters."""
+    """Filename for a real name. Scripts with no ASCII form keep their own letters."""
+    if cfg.keep_names:
+        return tidy_name(value, cfg)
     return slugify(value, cfg) or slugify(value, replace(cfg, unicode="keep"))
+
+
+def tidy_name(value: str, cfg: NamingConfig) -> str:
+    """The name as written, minus what Windows does not allow in filenames."""
+    value = IMAGE_SUFFIX_RE.sub("", unicodedata.normalize("NFC", value.strip()))
+    value = "".join(" " if c in '<>:"/\\|?*' or unicodedata.category(c).startswith("C") else c for c in value)
+    value = truncate(" ".join(value.split()).strip("-. "), cfg.max_stem_length).rstrip(". ")
+    return f"{value} image" if value.split(".")[0].lower() in RESERVED else value
 
 
 def truncate(value: str, limit: int) -> str:
@@ -112,6 +122,10 @@ def validate_manual_name(name: str, ext: str, cfg: NamingConfig) -> str:
     stem = IMAGE_SUFFIX_RE.sub("", unicodedata.normalize("NFC", name.strip()))
     if not stem:
         raise NamingError("Enter a filename.")
+    if cfg.keep_names:
+        if stem != tidy_name(stem, cfg):
+            raise NamingError(f"{name!r}: this is too long or has a character Windows does not allow in filenames.")
+        return f"{stem}.{ext}"
     if any(c in "/\\" for c in stem):
         raise NamingError(f"{name!r}: a filename cannot contain a folder path.")
     if not all(c in "-_" or c.isalnum() or unicodedata.category(c).startswith("M") for c in stem):

@@ -6,4 +6,4 @@ Small apps that speed up and automate publishing.
 
 | Tool | What it does |
 |---|---|
-| [Asset Migrator](asset-migrator/) | Moves the Midjourney images in a book to your GitHub folder and updates every link |
+| [Asset Migrator](asset-migrator/) | Moves the Midjourney images in a book to GitHub and updates every link |

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "asset-migrator"
-version = "0.2.0"
+version = "0.3.0"
 description = "Local-first tool that moves externally hosted images into a Git asset folder and rewrites the links."
 requires-python = ">=3.11"
 dependencies = [

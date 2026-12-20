@@ -21,6 +21,7 @@ from urllib.parse import quote
 
 from .config import RepositoryConfig, relative_path_problem, remote_problem
 from .models import MigratorError
+from .providers.local_files import IMAGE_EXTS
 
 CREDENTIAL_RE = re.compile(r"(\w+://)[^/@\s]+@")
 
@@ -61,6 +62,7 @@ class GitRepo:
         self.cfg = cfg
         self.workspace = Path(workspace)
         self.managed = not cfg.local_clone
+        self.direct = cfg.branch_mode == "direct"
         self._hash: str | None = None
         if self.managed:
             key = hashlib.sha256((cfg.remote or "").encode()).hexdigest()[:16]
@@ -145,18 +147,10 @@ class GitRepo:
         pairs = (row.split("\t", 1) for row in rows if "\t" in row)
         return {ref.removeprefix("refs/heads/"): sha for sha, ref in pairs}
 
-    def default_branch(self, address: str) -> str:
-        """Main branch of a remote that may not be cloned yet (read only)."""
-        self.workspace.mkdir(parents=True, exist_ok=True)
-        rows = self.out("ls-remote", "--symref", "--", address, "HEAD", cwd=self.workspace, timeout=180)
-        match = re.search(r"^ref: refs/heads/(\S+)\s+HEAD$", rows, re.M)
-        if not match:
-            raise GitError("The repository is empty or has no main branch.")
-        return match[1]
-
     def may_push(self) -> bool:
         """Ask the remote whether an upload would be accepted. Changes nothing."""
-        target = f"{self.base_commit()}:refs/heads/{self.cfg.work_branch}-access-check"
+        name = self.cfg.work_branch if self.direct else f"{self.cfg.work_branch}-access-check"
+        target = f"{self.base_commit()}:refs/heads/{name}"
         return self.git("push", "--dry-run", self.cfg.remote_name, target, check=False,
                         timeout=300).returncode == 0
 
@@ -192,6 +186,8 @@ class GitRepo:
         branch starts again from the base branch.
         """
         base, name = self.base_commit(), self.cfg.work_branch
+        if self.direct:  # always on top of what GitHub has now
+            return base
         local = self._ref(f"refs/heads/{name}")
         remote = self._ref(f"refs/remotes/{self.cfg.remote_name}/{name}")
         tip = local or remote
@@ -233,6 +229,12 @@ class GitRepo:
             if parent in tree.files:
                 raise GitError(f"{parent} is a file or link in the repository, not a folder.")
 
+    def image_folders(self) -> list[str]:
+        """Folders of the base branch that hold images, at any depth."""
+        folders = {str(PurePosixPath(p).parent) for p in self.tree(self.base_commit()).files
+                   if PurePosixPath(p).suffix.lower() in IMAGE_EXTS}
+        return sorted(folders - {"."}, key=str.casefold)
+
     # --- writing -----------------------------------------------------------
 
     def _identity(self) -> list[str]:
@@ -263,7 +265,7 @@ class GitRepo:
 
     def commit_files(self, start: str, files: dict[str, bytes], message: str) -> str:
         """Commit exactly `files` on the migration branch and return the commit."""
-        if self._checked_out():
+        if not self.direct and self._checked_out():
             raise GitError(f"The branch {self.cfg.work_branch!r} is open in a working folder. Switch "
                            "that folder to another branch, then try again.")
         tree = self.tree(start)
@@ -272,7 +274,7 @@ class GitRepo:
         changed = {p: d for p, d in files.items() if tree.blob(p) != self.blob_id(d)}
         if not changed:
             return start
-        branch = f"refs/heads/{self.cfg.work_branch}"
+        branch = "refs/asset-migrator/last" if self.direct else f"refs/heads/{self.cfg.work_branch}"
         old = self._ref(branch)
         with self._worktree(start) as root:
             for path, data in changed.items():
@@ -324,6 +326,8 @@ class GitRepo:
 
     def compare_url(self) -> str | None:
         """GitHub page for opening a pull request, when the remote is GitHub."""
+        if self.direct:
+            return None
         match = re.search(r"github\.com[:/]+([\w.-]+)/([\w.-]+?)(?:\.git)?/?$", self.remote_url or "")
         if not match:
             return None

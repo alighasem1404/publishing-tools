@@ -12,7 +12,7 @@ import secrets
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
@@ -420,7 +420,8 @@ class Migrator:
         self.manifest.save_run(plan.run_id, "running", {
             "documents": [{"doc_id": d.doc_id, "name": d.name, "repo_path": d.repo_path}
                           for d in plan.documents],
-            "naming": plan.naming, "overrides": plan.overrides, "names": plan.names})
+            "naming": plan.naming, "overrides": plan.overrides, "names": plan.names,
+            "assets_dir": self.cfg.repository.assets_dir})
         for item in plan.ready:
             self.manifest.save_source(item.source_key, item.image.sha256, item.origin, item.local_name)
 
@@ -443,19 +444,22 @@ class Migrator:
 
         new = [a for a in plan.assets.values() if a.is_new]
         self._step(STAGES[3], 0, len(new))
-        commit = start
+        commit, files = start, {}
+        noun = "image" if len(new) == 1 else "images"
+        message = f"chore(assets): migrate {len(new)} external {noun}"
         if new:
-            files = {}
             for asset in new:
                 data = self.manifest.image_bytes(asset.image.sha256)
                 if data is None:
                     raise MigratorError(f"The stored copy of {asset.filename} is missing or damaged. "
                                         "Supply the image again.")
                 files[asset.path] = data
-            noun = "image" if len(new) == 1 else "images"
-            commit = repo.commit_files(start, files, f"chore(assets): migrate {len(new)} external {noun}")
+            commit = repo.commit_files(start, files, message)
             log("commit", commit)
             result.branch, result.asset_commit = branch, commit
+        push_failed = False
+        if repo.direct and push:  # upload first: until GitHub accepts it, the commit counts for nothing
+            commit, push_failed = self._push_direct(plan, repo, start, commit, files, message, result, log)
         tree = repo.tree(commit)
         for asset in plan.assets.values():
             asset.blob = tree.blob(asset.path)
@@ -466,7 +470,8 @@ class Migrator:
                 path=asset.path, strategy=asset.strategy, blob=asset.blob, status=asset.status,
                 commit_sha=asset.commit, branch=branch)
 
-        push_failed = self._push(repo, commit, push, result, log)
+        if not repo.direct:
+            push_failed = self._push(repo, commit, push, result, log)
         if not push_failed and result.pushed:
             for asset in new:
                 asset.status = Status.PUSHED
@@ -499,6 +504,32 @@ class Migrator:
                     not asset.is_new and tree.blob(asset.path) != asset.blob):
                 raise MigratorError("The repository changed after the preview. Preview again, then "
                                     "start the migration.")
+
+    def _push_direct(self, plan: Plan, repo: GitRepo, start: str, commit: str, files: dict[str, bytes],
+                     message: str, result: RunResult, log) -> tuple[str, bool]:
+        """Add the images to the shared branch. If someone else uploaded in the
+        meantime, add them on top of that; nothing on GitHub is ever replaced."""
+        if commit == start:
+            return commit, False
+        self._step(STAGES[4])
+        for _ in range(4):
+            try:
+                repo.push(commit)
+            except GitError as exc:
+                failure = exc
+            else:
+                result.pushed, result.asset_commit = True, commit
+                log("push", commit)
+                return commit, False
+            repo.refresh()
+            latest = repo.start_commit()
+            if latest == start:
+                break  # not a race, so trying again cannot help
+            self._recheck(plan, repo, latest)
+            start, commit = latest, repo.commit_files(latest, files, message)
+        result.errors.append(f"The images could not be uploaded, so the new links are not confirmed. {failure}")
+        log("push", f"failed: {failure}")
+        return commit, True
 
     def _push(self, repo: GitRepo, commit: str, push: bool, result: RunResult, log) -> bool:
         """Push if authorized and needed. Returns True when a push failed."""
@@ -691,19 +722,21 @@ class _NamedImages:
                  repo: GitRepo, tree: Tree, folder: str):
         self.naming, self.repo, self.tree = naming, repo, tree
         self.from_list = naming.strategy == "name_list"
-        self.wanted: dict[str, str] = {}
+        names: dict[str, str] = {}
         if self.from_list:
-            self.wanted = {k: self._stem(n) for k, n in options.names.items()}
+            names = options.names
         elif naming.strategy == "alt_text":
-            self.wanted = {i.source_key: self._stem(next((o.alt for o in i.occurrences if o.alt), ""))
-                           for i in items}
+            names = {i.source_key: next((o.alt for o in i.occurrences if o.alt), "") for i in items}
+        self.shown = {k: name_stem(n, naming) for k, n in names.items()}
+        self.wanted = {k: self._stem(n) for k, n in names.items()}
         counts = Counter(self.wanted.values())
         self.wanted = {k: s for k, s in self.wanted.items() if s and counts[s] == 1}
         self.local = self._index((f.name, f) for f in options.local_files) if self.wanted else {}
         self.stored = self._index((p, p) for p in tree.in_folder(folder)) if self.wanted else {}
 
     def _stem(self, name: str) -> str:
-        return name_stem(name, self.naming)
+        """Form used for comparing: capitals, spaces and dashes do not matter."""
+        return name_stem(name, replace(self.naming, keep_names=False))
 
     def _index(self, rows) -> dict[str, list]:
         out: dict[str, list] = {}
@@ -735,7 +768,7 @@ class _NamedImages:
                                        for s in stems)
 
     def hint(self, key: str) -> str:
-        if stem := self.wanted.get(key):
+        if stem := self.shown.get(key):
             return f"No image yet. It will be named {stem}."
         return "No image yet."
 

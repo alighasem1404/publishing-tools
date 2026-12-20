@@ -10,23 +10,24 @@ Windows may show "Windows protected your PC" the first time, because the program
 
 **From this folder instead:** double-click `start.bat` (needs Python 3.11 or newer), or run `python launcher.py` on macOS and Linux after `pip install -r requirements.lock -e .`.
 
-## Set it up once
+## Sign in once
 
-Paste the link of one image on your GitHub that already works. The app works out the repository, the image folder and the link style from it. If your images use your own web address, it also asks for the repository, such as `you/your-images`.
+Press **Sign in**. GitHub opens its own sign-in window; the app never sees your password. The account must be allowed to add files to `fabfictionrpg/paging`.
 
-GitHub may open a sign-in window. The app never sees or stores your password or token. New images go to their own branch (`asset-migrator/` plus a random code), never to your main branch.
+That repository is built into the app, in `asset_migrator/preset.py`. New images go into the project's folder on the `main` branch. The app only adds files. It never replaces, renames or deletes anything there.
 
-Everything can also be set by hand, under "Set everything up by hand" in Settings.
+Every new link looks like `https://github.com/fabfictionrpg/paging/blob/main/<project>/<file>?raw=true`.
 
 ## Use it
 
 1. **Your book.** Drop the Markdown, JSON or HTML file.
-2. **Your images.** Drop the images or a ZIP, or paste a folder. Skip this if you have not saved them yet, or if they are already in your GitHub folder.
-3. **Image names.** Choose one:
-   - **Alt text.** "Castle at night" becomes `castle-at-night.png`. Images without alt text are numbered.
+2. **Project.** Choose the project folder, or **New project** to make one.
+3. **Your images.** Drop the images or a ZIP, or paste a folder. Skip this if you have not saved them yet, or if they are already in your GitHub folder.
+4. **Image names.** Choose one:
+   - **Alt text.** "Castle at night" becomes `Castle at night.png`. Images without alt text are numbered.
    - **List of links and names.** Paste links in one box and names in the other. Line 1 goes with line 1, and so on.
-4. **Check my book.** If a link in the book is not in your list, a pop-up shows it with the names that are left. Open the image in your browser and pick its name. A link you leave without a name stays unchanged.
-5. **Update my book,** then download the new copy. Your original file is never changed.
+5. **Check my book.** If a link in the book is not in your list, a pop-up shows it with the names that are left. Open the image in your browser and pick its name. A link you leave without a name stays unchanged.
+6. **Update my book,** then download the new copy. Your original file is never changed.
 
 **Images you have not saved yet.** Press **Open the first image**. The app opens it in your browser. Press Ctrl+S, then Enter. The app picks up the file from your Downloads folder, names it, and opens the next one by itself. You never type a filename. Files you saved stay known if you close the app.
 
@@ -39,9 +40,9 @@ Midjourney's site refuses downloads made by the app itself, which is why your br
 3. Alt text: a file you added with the same name as the alt text.
 4. An image of that name already in your GitHub folder.
 
-Capital letters, spaces and dashes make no difference: `Castle Gate.png` fits "castle-gate". Anything less certain is left for you to choose. The app never guesses and never works around blocked downloads.
+Capital letters, spaces and dashes make no difference: `castle-gate.png` fits "Castle Gate". Anything less certain is left for you to choose. The app never guesses and never works around blocked downloads.
 
-A link is only replaced after the new one is confirmed. With public links, the address must return the identical image. If your site only updates after a merge, the app says so: merge the branch, wait for the site, then press **Continue**.
+A link is only replaced after GitHub serves the identical image at the new address.
 
 ## Practice first
 
@@ -92,7 +93,8 @@ Add `--json` for machine-readable output and `--config PATH` for another setting
 
 ## Undo and recovery
 
-- **Before merging:** delete the migration branch. Your base branch was never touched.
+- **Images added to `main` by the app:** delete the file on GitHub, or use `git revert` on the commit listed in the report.
+- **With a separate migration branch, before merging:** delete the migration branch. Your base branch was never touched.
 - **After merging:** use `git revert` on the commits listed in the report.
 - **Interrupted or failed run:** open History and press Continue. Finished steps are found and not repeated.
 - **Local state** is in `%LOCALAPPDATA%\Asset Migrator\workspace` for the Windows app, or `workspace` here when started from this folder: `output` (results), `cache` (images), `manifest.sqlite3` (what was migrated) and `runs` (copies of your input). Keep it, because it lets later runs reuse earlier images. If you gave a GitHub address instead of a folder, unpushed commits also live there. The manifest stores full source links, so do not share it. Reports hide signatures and tokens.
@@ -112,7 +114,7 @@ Add `--json` for machine-readable output and `--config PATH` for another setting
 
 ## Limits
 
-- Commits go to a dedicated branch only. The app gives you a pull request link for GitHub but does not open or merge one.
+- With other settings files, commits go to a dedicated branch only. The app gives you a pull request link for GitHub but does not open or merge one.
 - Content in a second repository is exported, not committed.
 - SVG, AVIF and MDX are not supported.
 - Not built yet: AI naming, watched folder, other storage, image optimization.
