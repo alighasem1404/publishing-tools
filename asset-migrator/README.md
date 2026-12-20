@@ -27,7 +27,7 @@ Every new link looks like `https://github.com/fabfictionrpg/paging/blob/main/<pr
    - **Alt text.** "Castle at night" becomes `Castle at night.png`. Images without alt text are numbered.
    - **List of links and names.** Paste links in one box and names in the other. Line 1 goes with line 1, and so on.
 5. **Check my book.** If a link in the book is not in your list, a pop-up shows it with the names that are left. Open the image in your browser and pick its name. A link you leave without a name stays unchanged.
-6. **Check the images.** Each one is shown large, with its name, the heading above it and the words around it. **Open original** shows the old image for comparison. **Wrong image** lets you replace it.
+6. **Check the images.** Markdown and JSON books are shown as pages, the way The Homebrewery shows them, with the new images in place. **Next image** goes through them one by one. **Open original** shows the old image for comparison. **Wrong image** lets you replace it. An image that is not on a page, or is in an HTML file, is shown on its own with the words around it.
 7. **Confirm and upload.** Nothing reaches GitHub until you tick the box and press the upload button. Then download the new copy of your book. Your original file is never changed.
 
 **Images you have not saved yet.** Press **Open the first image**. The app opens it in your browser. Press Ctrl+S, then Enter. The app picks up the file from your Downloads folder, names it, and opens the next one by itself. You never type a filename. Files you saved stay known if you close the app.
@@ -130,3 +130,7 @@ Add `--json` for machine-readable output and `--config PATH` for another setting
 Build the Windows app with `pip install -e ".[build]"` and `python scripts/build_app.py`. The result is `dist/Asset Migrator.exe`.
 
 Tests use temporary repositories and a simulated network. `app.py` and `asset_migrator/cli.py` are front ends; `asset_migrator/pipeline.py` is the engine.
+
+## The page preview
+
+`asset_migrator/preview` holds The Homebrewery's own page renderer and themes (MIT License, Copyright (c) 2016 Scott Tolksdorf), so it works without its website. Font and icon licences sit beside it. To update it, see the first lines of `preview-src/build.mjs`.

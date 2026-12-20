@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https:; img-src 'self' https: http: data: blob:; font-src 'self' https: data:; connect-src data:; base-uri 'none'; form-action 'none'">
+<title>Book preview</title>
+<link rel="stylesheet" href="viewer.css">
+</head>
+<body>
+<div id="bar">
+  <button id="prev" title="Previous image" aria-label="Previous image">&#8592;</button>
+  <button id="next">Next image &#8594;</button>
+  <span id="where"></span>
+</div>
+<div id="card" hidden>
+  <strong id="name"></strong>
+  <span id="state"></span>
+  <button id="original">Open original</button>
+  <button id="wrong">Wrong image</button>
+</div>
+<div id="scroll" class="brewRenderer"><div id="pages" class="pages"></div></div>
+<script src="viewer.js"></script>
+</body>
+</html>

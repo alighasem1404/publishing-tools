@@ -27,12 +27,12 @@ def ready(cfg, tmp_path, app):
     folder = tmp_path / "images"
     folder.mkdir()
 
-    def start(book: str, **images: bytes):
+    def start(book: str, file: str = "home.md", **images: bytes):
         for name, data in images.items():
             (folder / f"{name}.png").write_bytes(data)
         at = app()
         next(u for u in at.get("file_uploader") if "Markdown" in u.label).set_value(
-            ("home.md", book.encode(), "text/markdown"))
+            (file, book.encode(), "text/plain"))
         next(t for t in at.text_input if "folder" in t.label).set_value(str(folder))
         return at.run()
 
@@ -173,7 +173,7 @@ def test_app_opens_images_and_picks_up_saved_files(ready, tmp_path, monkeypatch)
 
 def test_wrong_image_is_replaced_before_anything_is_uploaded(ready, tmp_path, repos):
     before = git(repos[0], "for-each-ref")
-    at = ready(f"# Keep\n\nThe old gate.\n\n![Castle]({MJ})\n\nIt creaks.", Castle=image(), right=image("green"))
+    at = ready(f"<h1>Keep</h1>\n\nThe old gate.\n\n<img src='{MJ}' alt='Castle'>\n\nIt creaks.", "home.html", Castle=image(), right=image("green"))
     at.radio(key="naming_style").set_value("alt_text")
     at = press(at.run(), "Check my book")
     shown = " ".join(t.value for t in at.text)
@@ -188,3 +188,26 @@ def test_wrong_image_is_replaced_before_anything_is_uploaded(ready, tmp_path, re
     upload(at)
     assert git(repos[0], "rev-parse", "asset-migrator/migration:assets/img/castle.png") == git(
         repos[0], "hash-object", str(tmp_path / "images/right.png"))
+
+
+def test_book_is_shown_as_pages_with_the_chosen_images(ready, tmp_path, monkeypatch):
+    shown, answer = [], {}
+
+    def pages(**given):
+        shown.append(given)
+        return dict(answer) or None
+
+    monkeypatch.setattr("streamlit.components.v1.declare_component", lambda *a, **k: pages)
+    at = ready(f"# Keep\n\n![Castle]({MJ})\n\\page\n![Sea]({MJ2})", Castle=image())
+    at.radio(key="naming_style").set_value("alt_text")
+    press(at.run(), "Check my book")
+    castle, sea = shown[-1]["images"]
+    assert shown[-1]["renderer"] == "V3" and "midjourney" not in shown[-1]["text"]
+    assert castle["name"] == "castle.png" and castle["ready"] and castle["src"].startswith("data:image/webp")
+    assert sea["name"] == "Sea" and not sea["ready"] and sea["src"].startswith("data:image/svg")
+    answer.update(action="wrong", key=castle["key"], at=1)
+    settle(at.run())
+    assert not shown[-1]["images"][0]["ready"], "the wrong image is taken out of the page"
+    runs = len(shown)
+    at.run()
+    assert len(shown) == runs + 1 and not at.session_state["job"], "one press counts once"

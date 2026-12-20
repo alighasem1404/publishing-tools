@@ -10,3 +10,4 @@ dist/
 /demo/
 .env
 .streamlit/secrets.toml
+node_modules/

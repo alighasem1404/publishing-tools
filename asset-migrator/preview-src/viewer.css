@@ -1,0 +1,16 @@
+html, body { height: 100%; margin: 0; overflow: hidden; background: #3b3f42; }
+#bar, #card { position: fixed; z-index: 10000; font: 14px "Segoe UI", system-ui, sans-serif; color: #fff; display: flex; align-items: center; gap: 10px; box-sizing: border-box; }
+#bar { top: 0; left: 0; right: 0; height: 46px; padding: 0 12px; background: #22262a; }
+#card { left: 12px; right: 12px; bottom: 12px; padding: 10px 14px; background: #22262a; border-radius: 8px; box-shadow: 0 4px 18px #0009; flex-wrap: wrap; }
+#card[hidden] { display: none; }
+#name { margin-right: auto; overflow-wrap: anywhere; }
+#state { color: #c9d1d8; }
+#bar button, #card button { font: inherit; color: #fff; background: #3a4148; border: 1px solid #59626b; border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+#bar button:hover, #card button:hover { background: #4a535b; }
+#bar button:focus-visible, #card button:focus-visible { outline: 2px solid #8cc4ea; outline-offset: 2px; }
+* { box-sizing: border-box; }
+#scroll { position: absolute; inset: 46px 0 0; overflow: auto; padding: 12px 0; box-sizing: border-box; }
+:where(.pages) > :where(.page) { width: 215.9mm; height: 279.4mm; margin: 0 auto 24px; contain: strict; content-visibility: auto; contain-intrinsic-size: auto none; overflow: clip; box-shadow: 1px 4px 14px #000; }
+img[data-n] { cursor: pointer; }
+img[data-n]:hover { outline: 4px solid #8cc4ea; outline-offset: -4px; }
+img[data-n].current { outline: 5px solid #ffb02e; outline-offset: -5px; }

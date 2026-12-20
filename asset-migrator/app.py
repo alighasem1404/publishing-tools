@@ -16,14 +16,16 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import streamlit as st
+import streamlit.components.v1 as components
 from PIL import Image
 
 from asset_migrator.collector import Collector, Store, downloads_folder
 from asset_migrator.config import Config, ConfigError, load_config, save_config
 from asset_migrator.context import place_of
 from asset_migrator.git_sync import GitRepo, find_git
+from asset_migrator.homebrewery import VIEWER, Book, read_book
 from asset_migrator.manifest import Manifest
-from asset_migrator.models import Cancelled, Document, MigratorError, Plan
+from asset_migrator.models import Cancelled, Document, MigratorError, Plan, PlanItem
 from asset_migrator.naming import tidy_name
 from asset_migrator.namelist import match_names, parse_name_list
 from asset_migrator.pipeline import Migrator, PlanOptions, make_documents
@@ -42,6 +44,7 @@ STATUS_TEXT = {"replaced": "Done", "failed": "Needs attention", "pending_deploym
                "committed": "Saved, not uploaded", "pushed": "Uploaded, not confirmed", "planned": "New",
                "reused": "Already uploaded"}
 SKIP = "\0skip"
+PREVIEW_SIZE, PREVIEW_HEIGHT = 1000, 820
 state = st.session_state
 
 
@@ -156,7 +159,7 @@ def large_preview(workspace: str, sha256: str) -> bytes | None:
         return None
     with Image.open(io.BytesIO(data)) as image:
         small = image.convert("RGBA")
-        small.thumbnail((700, 700))
+        small.thumbnail((PREVIEW_SIZE, PREVIEW_SIZE))
         buffer = io.BytesIO()
         small.save(buffer, "WEBP", quality=85)
     return buffer.getvalue()
@@ -472,7 +475,7 @@ def review(plan: Plan, cfg: Config, naming, local_files: list) -> None:
     if state.wrong and st.button("Undo: use the images I marked as wrong"):
         state.wrong, state.recheck = set(), True
         st.rerun()
-    image_cards(plan, cfg)
+    image_cards(plan, cfg, book_preview(plan, cfg))
     table = [{
         "Image": thumbnail(cfg.workspace, item.image.sha256) if item.image else None,
         "Name": row["filename"] or "", "Status": STATUS_TEXT.get(item.status, item.status),
@@ -523,11 +526,81 @@ def review(plan: Plan, cfg: Config, naming, local_files: list) -> None:
         st.rerun()
 
 
-def image_cards(plan: Plan, cfg: Config) -> None:
-    """Every image at a size that can be judged, beside its place in the book."""
-    shown = [i for i in plan.items if i.image and i.group]
+def reject(item: PlanItem, cfg: Config) -> None:
+    """The user says this is not the right image."""
+    Store(cfg.workspace).remove(item.source_key)
+    state.matches.pop(item.source_key, None)
+    state.wrong.add(item.source_key)
+    state.recheck = True
+    st.rerun()
+
+
+NO_IMAGE = "data:image/svg+xml;base64," + base64.b64encode(
+    b'<svg xmlns="http://www.w3.org/2000/svg" width="480" height="300" viewBox="0 0 480 300">'
+    b'<rect width="480" height="300" fill="#f7d9d2"/><rect x="6" y="6" width="468" height="288" fill="none" '
+    b'stroke="#a33a24" stroke-width="4" stroke-dasharray="14 10"/><text x="240" y="160" font-size="30" '
+    b'font-family="Segoe UI,sans-serif" text-anchor="middle" fill="#7a2413">Image still missing</text></svg>').decode()
+show_pages = components.declare_component("homebrewery_preview", path=str(VIEWER))
+
+
+def preview_image(item: PlanItem, plan: Plan, cfg: Config) -> dict:
+    asset = plan.assets.get(item.group) if item.group else None
+    small = large_preview(cfg.workspace, item.image.sha256) if item.image else None
+    facts = {"key": item.source_key, "ready": bool(item.image), "src": NO_IMAGE, "scale": 0,
+             "name": asset.filename if asset else item.occurrences[0].alt or "No name yet",
+             "state": item.error or "Image still missing"}
+    if small:
+        longest = max(item.image.width, item.image.height)
+        facts |= {"src": "data:image/webp;base64," + base64.b64encode(small).decode(),
+                  "scale": min(1, PREVIEW_SIZE / longest),
+                  "state": "New image" if not asset or asset.is_new else "Already on GitHub"}
+    return facts
+
+
+def book_preview(plan: Plan, cfg: Config) -> set[str]:
+    """The book as Homebrewery pages. Returns the links that can be checked there."""
+    books: dict[str, Book] = {}
+    for doc in plan.documents:
+        if doc.doc_id in plan.scan.errors:
+            continue
+        numbered = [(o, n) for n, i in enumerate(plan.items) for o in i.occurrences if o.doc_id == doc.doc_id]
+        if numbered and (book := read_book(doc, numbered)) and book.shown():
+            books[doc.doc_id] = book
+    if not books:
+        return set()
+    names = {d.doc_id: d.name for d in plan.documents}
+    doc_id = next(iter(books))
+    if len(books) > 1:
+        doc_id = st.selectbox("Book to look at", list(books), format_func=names.get)
+    book = books[doc_id]
+    st.caption("Your book with the new images, as The Homebrewery shows it. Press Next image to go through them, "
+               "or click an image to see its name." + (f" {book.note}" if book.note else ""))
+    if any(host in book.style for host in cfg.sources.allowed_hosts):
+        st.warning("The Style part of this book also has Midjourney links. The app does not change those, "
+                   "so please replace them by hand.")
+    numbers = sorted(book.shown())
+    images = [preview_image(i, plan, cfg) if n in numbers else {"key": "", "src": NO_IMAGE}
+              for n, i in enumerate(plan.items)]
+    answer = show_pages(book=names[doc_id], text=book.text, style=book.style, renderer=book.renderer,
+                        theme=book.theme, lang=book.lang, images=images, height=PREVIEW_HEIGHT,
+                        version=f"{state.version} {doc_id}", key=f"pages_{state.version}_{doc_id}", default=None)
+    if answer and answer["at"] != state.get("answered"):
+        state.answered = answer["at"]
+        item = next((i for i in plan.items if i.source_key == answer["key"]), None)
+        if item and answer["action"] == "original":
+            webbrowser.open(item.source_key)
+        elif item and answer["action"] == "wrong" and item.image:
+            reject(item, cfg)
+    return {plan.items[n].source_key for b in books.values() for n in b.shown()}
+
+
+def image_cards(plan: Plan, cfg: Config, on_pages: set[str]) -> None:
+    """Images that are not on the pages, each beside its place in the file."""
+    shown = [i for i in plan.items if i.image and i.group and i.source_key not in on_pages]
     if not shown:
         return
+    if on_pages:
+        st.write(f"**{plural(len(shown), 'more image')}** in the file, but not on the pages:")
     docs = {d.doc_id: d for d in plan.documents}
     texts = {d: decode_document(docs[d].data).text for d in {o.doc_id for i in shown for o in i.occurrences}}
     for n, item in enumerate(shown):
@@ -554,11 +627,7 @@ def image_cards(plan: Plan, cfg: Config) -> None:
             if open_.button("Open original", key=f"original_{state.version}_{n}", width="stretch"):
                 webbrowser.open(item.source_key)
             if wrong.button("Wrong image", key=f"wrong_{state.version}_{n}", width="stretch"):
-                Store(cfg.workspace).remove(item.source_key)
-                state.matches.pop(item.source_key, None)
-                state.wrong.add(item.source_key)
-                state.recheck = True
-                st.rerun()
+                reject(item, cfg)
 
 
 def collect_images(plan: Plan, cfg: Config) -> None:

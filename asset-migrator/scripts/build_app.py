@@ -34,7 +34,7 @@ def main() -> None:
     PyInstaller.__main__.run([
         str(ROOT / "launcher.py"), "--name", "Asset Migrator", "--onefile", "--windowed", "--noconfirm", "--clean",
         "--icon", str(icon), "--splash", str(splash), "--add-data", f"{ROOT / 'app.py'}:.",
-        "--collect-submodules", "asset_migrator", "--collect-data", "streamlit", "--copy-metadata", "streamlit",
+        "--collect-submodules", "asset_migrator", "--collect-data", "asset_migrator", "--collect-data", "streamlit", "--copy-metadata", "streamlit",
         "--collect-submodules", "streamlit", "--hidden-import", "sqlite3",
         "--distpath", str(ROOT / "dist"), "--workpath", str(WORK), "--specpath", str(WORK)])
 

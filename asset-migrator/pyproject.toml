@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "asset-migrator"
-version = "0.4.0"
+version = "0.5.0"
 description = "Local-first tool that moves externally hosted images into a Git asset folder and rewrites the links."
 requires-python = ">=3.11"
 dependencies = [
@@ -24,6 +24,9 @@ asset-migrator = "asset_migrator.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["asset_migrator*"]
+
+[tool.setuptools.package-data]
+asset_migrator = ["preview/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
